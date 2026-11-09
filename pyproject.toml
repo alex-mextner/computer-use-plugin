@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hyper-computer"
-version = "0.0.0"
+version = "0.1.0"
 description = "computer: connect chat clients (ChatGPT first) to this PC's computer-use MCP server"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -33,7 +33,7 @@ testpaths = ["tests"]
 markers = ["live: needs the real machine (COMPUTER_LIVE=1)", "integration: runs real binaries on scratch ports (COMPUTER_INTEGRATION=1)"]
 
 [tool.ruff]
-line-length = 130
+line-length = 140
 target-version = "py313"
 extend-exclude = ["ci"]
 
@@ -42,5 +42,12 @@ extend-select = ["E501", "I", "UP", "B"]
 
 [tool.pyright]
 include = ["computerlib", "tests"]
+# a script that runs as a child process standing in for Desktop Commander; it parses JSON lines untyped on purpose
+ignore = ["tests/chatgpt/stub_mcp.py"]
 typeCheckingMode = "strict"
+# agenttools libs ship no py.typed yet; pyright then infers their types from source.
+reportMissingTypeStubs = false
 pythonVersion = "3.13"
+
+[tool.setuptools.package-data]
+"computerlib.targets.chatgpt" = ["data/desktop-commander/*"]

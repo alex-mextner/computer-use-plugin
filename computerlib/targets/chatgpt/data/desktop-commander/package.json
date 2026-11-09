@@ -1,0 +1,9 @@
+{
+  "name": "computer-chatgpt-desktop-commander",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The one dependency of the chatgpt target: Desktop Commander at an exact version. package-lock.json pins it and everything below it with integrity hashes; `computer chatgpt init` runs npm ci against it.",
+  "dependencies": {
+    "@wonderwhy-er/desktop-commander": "0.3.1"
+  }
+}
