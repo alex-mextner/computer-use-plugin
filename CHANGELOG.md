@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- A stranger can no longer make a valid ChatGPT token read `client=unverified` after a shim restart: the shim refused any page
+  of mcp-auth-proxy's OAuth store bigger than 1 MiB, so one open registration with a multi-MiB redirect URI list that landed next
+  to ChatGPT's token hid it. The lookup now reads only the elements it searches and the one record it needs (at most 256 KiB),
+  a few KiB per call whatever else the store holds. A request with more than one Authorization header is now answered 400 and
+  not forwarded, since the proxy checks one of them and the label could name the client of another (#60).
+
 ## 0.4.1
 
 - The ChatGPT shim no longer delays each small response by about 40 ms: it wrote the headers and the body in two writes with
