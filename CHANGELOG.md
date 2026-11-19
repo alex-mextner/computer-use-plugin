@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- The same-name guards of `install` and `login` now fail closed in three more cases. A tunnel whose `cloudflared tunnel info`
+  shows no live connection but lists a connector without its own connection data (`conns` null or missing) counts as unknown,
+  so adopting it by `--tunnel-name` needs `--force-takeover` instead of passing as "no live connections". The hostname is now
+  routed by the id of the tunnel that was checked, not by its name: cloudflared resolves a name through a `credentials-file`
+  named in its config first, so with `--cloudflared-dir` at such a config the record could point at another tunnel; the
+  command `--skip-dns` prints to run by hand now names this target's binary, config and certificate and takes the id from
+  `$COMPUTER_TUNNEL_ID` (it does not run while that is unset). An old credentials file without a TunnelID (written by older
+  cloudflared releases) no longer ends in a dead end: as `<tunnel id>.json` it is taken and copied to `<tunnel name>.json`
+  with the TunnelID added, and an old `<tunnel name>.json` is refused with a fix that works (copy the original under the name
+  cloudflared gave it, `<tunnel id>.json`, next to it and re-run), since such tunnels may have no credentials to fetch again
+  (#46).
+
 ## 0.4.1
 
 - The ChatGPT shim no longer delays each small response by about 40 ms: it wrote the headers and the body in two writes with
