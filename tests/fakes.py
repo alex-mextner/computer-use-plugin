@@ -19,7 +19,12 @@ def write_executable(path: Path, body: str) -> Path:
 
 
 def fake_node(
-    directory: Path, *stub_args: str, exec_path: Path | None = None, version: str = "24.0.0", browser_side_effect: str = ""
+    directory: Path,
+    *stub_args: str,
+    exec_path: Path | None = None,
+    version: str = "24.0.0",
+    browser_side_effect: str = "",
+    stub: Path = STUB_SERVER,
 ) -> Path:
     """A `node` that answers `-p` with its exec path (default itself) and version, logs a run of puppeteer's `install.mjs` to
     `node.log` next to itself, runs the shell snippet `browser_side_effect` (exit `$FAKE_BROWSER_EXIT`, default 0), answers the
@@ -33,7 +38,7 @@ def fake_node(
         f'case "$1" in */install.mjs) echo "$PWD $@" >> "{directory}/node.log"; {browser_side_effect}\n'
         'echo "browser download failed" >&2; exit "${FAKE_BROWSER_EXIT:-0}";; esac\n'
         'if [ "$1" = "-e" ]; then [ -z "$FAKE_BROWSER_MISSING" ]; exit $?; fi\n'
-        f'exec "{sys.executable}" "{STUB_SERVER}" "$@" {" ".join(stub_args)}\n',
+        f'exec "{sys.executable}" "{stub}" "$@" {" ".join(stub_args)}\n',
     )
 
 

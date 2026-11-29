@@ -23,12 +23,15 @@ def subcommands(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentP
 
 
 def command_parsers(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentParser]:
-    """`computer <target> <command>` -> its parser, for every command the parser registers."""
-    return {
-        f"computer {target} {name}": command
-        for target, sub in subcommands(parser).items()
-        for name, command in subcommands(sub).items()
-    }
+    """`computer <target> <command> [<subcommand>]` -> its parser, for every command (and sub-command) the parser registers."""
+    found: dict[str, argparse.ArgumentParser] = {}
+    for target, sub in subcommands(parser).items():
+        for name, command in subcommands(sub).items():
+            line = f"computer {target} {name}"
+            nested = subcommands(command)
+            found[line] = command
+            found.update({f"{line} {child}": child_parser for child, child_parser in nested.items()})
+    return found
 
 
 def test_readme_documents_every_command() -> None:

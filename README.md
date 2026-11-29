@@ -35,6 +35,7 @@ Needs Python 3.13. License: MIT.
 Claude Desktop --stdio--> computer mcp serve --> Desktop Commander (pinned)
 
 ChatGPT --HTTPS--> Cloudflare named tunnel --> shim (127.0.0.1:8767) --> mcp-auth-proxy (127.0.0.1:8766) --stdio--> computer mcp serve --terminal-only
+                                                                                                          (hub) --ssh stdio--> member: computer mcp serve --local-only
 ```
 
 The core (`computer mcp`) owns one pinned Desktop Commander install; each client gets a thin adapter that only knows that client.
@@ -71,6 +72,12 @@ login in front of Desktop Commander, and a small shim that adds what ChatGPT's c
   tools earlier with the proxy’s `tool not found` error; UI-origin calls to listed tools reach the relay refusal. The original
   `start_process` description is retained with terminal-profile guidance appended, so public mode receives it even though its
   proxy omits initialization instructions. Ordinary command results are not truncated by this profile. Generic MCP and Claude keep the default profile unless the flag is explicitly passed.
+
+- `--local-only` (`computer mcp serve --local-only`) is what a fleet member runs (the hub's ssh key is only allowed to start this): it never acts
+  as a hub even when a `fleet.toml` is present, and it adds the machine's identity (`computer` version, host name, OS and CPU,
+  memory, whether `write_pdf` can work) to the `initialize` answer under `_meta["computer/member"]`, which MCP clients ignore.
+  With members in `fleet.toml`, plain `computer mcp serve` (and `--terminal-only`) is a fleet hub: see "One connector, many
+  machines". Without members nothing differs from before.
 
 ### PDF output on Ubuntu 23.10+ (AppArmor)
 
@@ -253,6 +260,159 @@ refused (see step 3) and `--machine-name` gives it another name. A configuration
 CPUs: x86_64 and aarch64 (`mcp-auth-proxy` publishes Linux builds for amd64 and arm64 only), so an ARM board such as an Odroid needs
 a 64-bit OS; on another CPU install stops before writing anything. macOS is out of scope (the stack runs as systemd user units).
 
+### One connector, many machines
+
+`computer chatgpt fleet` turns the machine that already runs the ChatGPT stack into a **hub**: its one connector, its one URL and
+its one login now also reach other machines of yours. Nothing is installed on a member that listens, tunnels or talks to ChatGPT.
+
+```mermaid
+flowchart LR
+    C["ChatGPT (one connector)"] -->|"HTTPS + OAuth"| T["Cloudflare tunnel -> shim -> mcp-auth-proxy"]
+    T -->|stdio| H["computer mcp serve (the hub)"]
+    H --> L["Desktop Commander on the hub (machine: local)"]
+    H -->|"ssh, hub key, forced command: one stdio session per machine"| A["member alpha: computer mcp serve --local-only -> Desktop Commander"]
+    H -->|"ssh, the same"| B["member beta: computer mcp serve --local-only -> Desktop Commander"]
+```
+
+The model sees the same Desktop Commander tools as before. With members in `fleet.toml`, `tools/list` gives every tool one more
+optional argument, `machine` (an enum of `local` and the members, default `local`), and adds one tool, `list_machines`. A call
+with `machine=alpha` runs on alpha: the hub strips `machine` and sends the call over a persistent `ssh` stdio session to
+`computer mcp serve --local-only` there; the answer comes back under the caller's own request id. `list_machines` answers for
+every machine with `name`, `state` (`online`, `offline`, `pending-auth`, `unreachable` or `disabled`), the `reason` when it is not
+online, `last_seen`, `hostname`, `os`, `arch`, the versions, free memory, the memory a session of it uses and whether `write_pdf` works there. A `machine` that is
+not in the list is refused with the list of valid names. The answers of `start_process` and `list_sessions` end with a text item
+`[machine: <name>]`, so a PID read later is known to belong to that machine.
+
+**Setup.** On the hub, with the hub already running the ChatGPT stack of this release:
+
+```sh
+computer chatgpt fleet add clvm clvm            # saves it in fleet.toml, creates the hub's ssh key, pins the host key
+computer chatgpt fleet install clvm             # a dry run: shows every step and the exact authorized_keys line, changes nothing
+computer chatgpt fleet install clvm --yes       # installs what is missing (user space, no sudo), authorises the hub key
+computer chatgpt fleet status                   # reachability, versions, latency, drift of every member
+```
+
+No restart of the bridge is needed (`computer mcp serve` re-reads `fleet.toml` within a second); ChatGPT shows the new `machine`
+values after the connector's tools are refreshed (Plugins -> the connector -> refresh). `fleet add` makes the key
+`~/.config/computer/chatgpt/fleet/id_ed25519` (mode 600, no passphrase: the hub starts unattended) on first use and prints only
+the public half. The host key of the member is taken from your own `known_hosts` when you already trust it, else scanned: the
+fingerprints are shown and nothing is trusted until you compare them with the machine's own and re-run the same command with
+`--yes`, which pins only the keys whose fingerprints that first run showed (within 10 minutes; a key that changed since is
+refused). `fleet add --disabled` never contacts the machine. Running `fleet add` again on a member that is already listed changes
+only the flags you give (`--enabled`/`--disabled`, `--user`, `--computer`, `--note`, `--idle-seconds`, `--max-output`; `--user ""`
+or `--note ""` clears one) and keeps the rest, so `fleet install`'s recorded `computer` path and `idle_seconds` survive.
+`fleet add --install` runs `fleet install` right after (with `--yes` the host key must already be trusted or shown earlier,
+else exit 2). `fleet install` uses your own ssh access to the member (your usual key or agent; it may prompt), never a password guess:
+
+1. installs `uv` (a pinned release, sha256 verified) and, when `node` is missing or older than what Desktop Commander 0.3.2
+   declares (22.12), a pinned Node.js (official tarball, sha256 verified) into `~/.local`, never with sudo;
+2. installs the hub's own release of `computer` (`uv tool install` from the git tag `v<hub version>`) when the member has another
+   version, and runs `computer mcp install` there (the Desktop Commander lockfile install);
+3. authorises the hub key last, so a half-installed member is never reachable: `~/.ssh/authorized_keys` gets one line
+   `command="<computer> mcp serve --local-only",restrict ssh-ed25519 AAAA... computer-fleet-hub@<hub>`, added once (a rerun
+   changes nothing; an older entry of the same key is replaced; a symlinked file is written through; the file is rewritten
+   through a temporary file next to it, never truncated in place, and the old one is kept as `authorized_keys.fleet-bak`). The
+   member needs `git` and `curl` or `wget`; a missing one is reported before anything changes.
+
+A member that already has the hub's release, Desktop Commander and the key changes nothing and says so. On a small board (under
+2 GB of RAM) `fleet install` also suggests `idle_seconds = 90`. Members on aarch64 have no Chrome for Testing from puppeteer, so
+`write_pdf` is reported unavailable there (`fleet status` and `list_machines` say so); the shell, file and search tools do not
+need it. `fleet remove <name>` drops the member; `--revoke --yes` also deletes the hub key's line from its `authorized_keys`
+(through the same safe write; when the key was not there it says so and writes nothing; when it cannot be revoked the member is
+still removed from `fleet.toml` and the command exits 7 saying the key is STILL authorised).
+`fleet list` shows `fleet.toml` and the last known state without touching the network; `fleet doctor` names the fix for every
+problem (key mode, unpinned host key, a member that is pending-auth, version drift).
+
+**`fleet.toml`** (`~/.config/computer/chatgpt/fleet.toml`; the hub itself is the implicit member `local`):
+
+```toml
+[settings]
+call_timeout = 600       # seconds a call to a member may run before it fails (default 600)
+connect_timeout = 20     # seconds for the ssh handshake of a new session (default 20)
+idle_seconds = 900       # close a member's session after this long without a call; 0 never (default 900)
+max_output = 1000000     # characters of text one call may return; 0 no limit (default 1000000)
+                         # call_timeout and connect_timeout must be above 0 and at most 86400; idle_seconds and max_output may not be negative
+
+[members.bananapi-m4]
+ssh = "bananapi-m4"      # host, address or ~/.ssh/config alias
+user = "ultra"           # optional
+computer = "/home/ultra/.local/bin/computer"   # `fleet install` records the absolute path (ssh's PATH rarely has ~/.local/bin)
+idle_seconds = 90        # a small board keeps no Desktop Commander it is not using
+max_output = 200000
+
+[members.do-edge]
+ssh = "do-edge"
+enabled = false          # listed, never contacted: state `disabled`, reason from `note`
+note = "offline since October"
+```
+
+**What happens when.** Sessions start on the first call to a machine and are reused, so a PID from `start_process` stays valid
+for `read_process_output`, `interact_with_process` and `force_terminate` as long as the session lives: pass the same `machine`
+every time. A session that ends because its machine rebooted, its network dropped or its Desktop Commander died is replaced by the
+next call (the call that was running fails, saying the command may or may not have run). A session is closed after `idle_seconds`
+without a call (`session closed after idle` in the journal) and the processes started in it are no longer reachable by PID:
+raise `idle_seconds` for long jobs, or run them with `nohup` and read the files. A call that outlives `call_timeout` fails with the
+machine named; the hub then pings the member: an answer keeps the session (the call may still be running there), none closes
+it. A member that is down costs only the calls addressed to it: they answer `isError` with the machine, its state and the cause
+(`pending-auth: the hub's ssh key is not authorised on X: run fleet install X --yes`), the other machines, `tools/list` and
+`initialize` never wait on it. `list_machines` pings the members that have an open session and probes the others (a short handshake,
+then closed); one probe round runs at a time and a status younger than 30 s is reused, so a model that retries it cannot start a
+Desktop Commander on every member at once. `fleet status` shares the probe: a probe younger than 30 s is served from the cache
+(`--refresh` probes now); the cache is `~/.config/computer/chatgpt/fleet/status.json`. A client that cancels a call to a member
+ends it at once (nothing is answered, the slot is free again). Editing a member's `ssh`, `user` or `computer` in `fleet.toml`
+replaces its session within a second (processes started in the old one are gone); editing only `note`, `idle_seconds` or
+`max_output` keeps it. A call that names a machine other than `local` while `fleet.toml` has no members (the last one was just
+removed, or the file could not be read at start) is refused naming the machine, never run on the hub.
+
+**Version drift.** Every machine runs the pinned Desktop Commander of the hub's release, so every tool set is the hub's. The
+hub's `tools/list` never asks a member; on every connect it compares the member's `computer` and Desktop Commander versions with
+its own and reports a difference as drift in `fleet status` (exit 3), `fleet doctor` and `list_machines`. `fleet status` and
+`fleet doctor` exit 3 for an enabled member that is not online or has drifted; a disabled member is listed and never fails them.
+
+**Logs.** Each forwarded call writes one line to the hub's stderr (the bridge's journal): `fleet: machine=alpha tool=start_process
+status=ok ms=212`. Never arguments or output. The existing access log of the shim is unchanged.
+
+**Security.** The hub's key lives only in `fleet/id_ed25519` (mode 600) and is never printed, logged or put on a command line.
+On a member its authorized_keys entry forces `computer mcp serve --local-only` and carries `restrict`: that key cannot run any
+other command, get a pty, forward ports or agents, or run the user's rc file; ssh runs the hub's key only with `BatchMode`,
+`IdentitiesOnly`, no agent and `StrictHostKeyChecking=yes` against `fleet/known_hosts` (a changed host key is refused and reported
+as pending-auth, not accepted), with `ConnectTimeout=5` and `ServerAliveInterval=15`. The session reads none of your own ssh
+configuration (`-F /dev/null`; the host name, port, user and jump host are resolved once with `ssh -G` and passed explicitly), so
+an `IdentityFile` or forward in `~/.ssh/config` can never log the hub in with one of your own keys: a member that has not
+authorised the hub key is `pending-auth`, whatever your keys can do. Be honest about the limit: Desktop Commander
+is itself a shell, so whoever reaches the hub's connector can run commands on every member as that member's user. The blast radius
+of the connector is every machine in the fleet, and a stolen hub key can start that same server on the members, but not
+anything else; ssh's surface on a member is narrowed, the power of the tool is not. Keep the connector password private, use
+`computer chatgpt end --revoke` to drop issued tokens, and remove a member you no longer trust with `fleet remove --revoke`. The
+terminal-only profile applies to every machine: file tools and UI-origin calls are refused at the hub before anything is sent. A
+member's `computer mcp serve --local-only` never acts as a hub, so a member cannot be asked to reach further members. Nothing is
+written to a member without `--yes`; the line `fleet add` and `fleet install` print is what `--yes` writes. The reason strings of
+`list_machines` come from ssh's own words (no keys, no passwords) and are visible to the model.
+
+**One connector, per-machine connectors, or tunnel mode?**
+
+| | one connector, many machines (`fleet`) | one connector per machine ("Several machines") | tunnel mode (experimental) |
+|---|---|---|---|
+| ChatGPT connectors to create | 1 | 1 per machine | 1 per machine |
+| public hostnames / Cloudflare tunnels | 1 (the hub's) | 1 per machine | none (OpenAI's tunnel) |
+| OAuth logins and passwords | 1 | 1 per machine | none (a runtime API key per machine) |
+| runs on an extra machine | nothing; Desktop Commander starts on demand over ssh | 4 processes, always on | tunnel-client + Desktop Commander, always on |
+| an extra machine must reach the internet when running | no (only the hub reaches it, over ssh; `fleet install` downloads once) | yes | yes |
+| needs ssh from the hub to the member | yes (tailnet or LAN is enough) | no | no |
+| hub off | every machine unreachable | only that machine | only that machine |
+| a machine that is asleep or down | its calls fail, the rest work | its connector fails | its connector fails |
+| choosing the machine | the `machine` argument, said in the prompt | by connector | by connector |
+| a stolen connector login reaches | every machine in the fleet | one machine | one machine |
+| extra latency per call | one ssh stdio hop (first call per session: a handshake) | none | none |
+
+Use the per-machine setup when a machine must stay reachable by itself or when you would not trust the hub with a shell on it; use
+the fleet when one login and one place to look is worth having the hub as the single door.
+
+Limits: ssh from the hub to each member must work with the hub's key (a tailnet name is enough); the hub's release must be tagged
+(`fleet install` installs `v<hub version>` of this repository) and the member needs `git`; only Linux members (x86_64, aarch64) have
+pins. `fleet install` on a board with little RAM can run out of memory in `npm ci` (it warns and retries once with a smaller Node
+heap); a member's Desktop Commander runs only while a session is open.
+
 ### A new machine: login or an existing certificate
 
 The first `install` on a machine without a Cloudflare account certificate runs `cloudflared tunnel login`. It prints a URL (shown
@@ -307,12 +467,14 @@ names ignoring case and would read the last).
 | `connect` | ChatGPT dialog fields, clipboard, live checklist. Flags: `--name` (default: the machine name), `--no-open`, `--no-copy`, `--no-wait`, `--timeout` |
 | `run` | run the stack in the foreground without systemd (development, proofs on scratch ports); `--no-tunnel` (public mode) |
 | `uninstall` | remove the unit files; `--purge` also deletes config, password, tunnel key, OAuth state, logs, binaries and the default cloudflared directory. Without a config, `--purge` also stops and removes the unit files this tool wrote under another `--unit-prefix` (found by their marker line). The shared Desktop Commander, the Cloudflare tunnel and its DNS record are kept (it says so) |
+| `fleet` | one connector, many machines (section above): `fleet add <name> <ssh-target>` (flags `--user`, `--computer`, `--note`, `--enabled`, `--disabled`, `--idle-seconds`, `--max-output`, `--install`, `--yes`; on a listed member only the flags given change), `fleet remove <name>` (`--revoke`, `--yes`), `fleet list` (`--json`), `fleet status` (`--json`, `--refresh`; exit 3 when an enabled member is not online or has drifted), `fleet install <name>` (`--yes`; without it a dry run), `fleet doctor` (`--json`) |
 | `shim`, `quiet` | internal: what the units run. `shim` takes `--external-url`, `--listen-port`, `--upstream-port`, `--log-file`, `--oauth-db` (the proxy's OAuth store, read only) |
 
 As full command lines: `computer chatgpt install`, `computer chatgpt init`, `computer chatgpt login`, `computer chatgpt start`,
 `computer chatgpt stop`, `computer chatgpt restart`, `computer chatgpt end`, `computer chatgpt status`, `computer chatgpt logs`,
 `computer chatgpt doctor`, `computer chatgpt connect`, `computer chatgpt run`, `computer chatgpt uninstall`, `computer chatgpt shim`,
-`computer chatgpt quiet`.
+`computer chatgpt quiet`, `computer chatgpt fleet`; the fleet sub-commands are `computer chatgpt fleet add`, `computer chatgpt fleet remove`,
+`computer chatgpt fleet list`, `computer chatgpt fleet status`, `computer chatgpt fleet install` and `computer chatgpt fleet doctor`.
 
 ### Healing a hung unit (`doctor --heal`)
 
@@ -443,6 +605,8 @@ Design: `docs/superpowers/specs/2026-11-17-chatgpt-target-design.md`. Moving an 
 uv sync --group dev
 uv run --group dev ruff check . && uv run --group dev pyright && uv run --group dev pytest -q
 COMPUTER_INTEGRATION=1 COMPUTER_PROXY_BIN=/path/to/mcp-auth-proxy uv run --group dev pytest tests/chatgpt/test_end_to_end.py
+COMPUTER_INTEGRATION=1 COMPUTER_PROXY_BIN=/path/to/mcp-auth-proxy [COMPUTER_DC_TREE=/path/to/a/desktop-commander/tree] uv run --group dev pytest tests/fleet/test_end_to_end.py
+COMPUTER_INTEGRATION=1 uv run --group dev pytest tests/fleet/test_real_sshd.py   # the forced-command key against a real sshd on a scratch port
 COMPUTER_INTEGRATION=1 COMPUTER_TUNNEL_BIN=/path/to/tunnel-client uv run --group dev pytest tests/chatgpt/test_tunnel_end_to_end.py
 COMPUTER_BENCHMARK=1 uv run --group dev pytest tests/chatgpt/test_shim_uploads.py -k benchmark
 ```

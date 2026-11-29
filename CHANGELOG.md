@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.6.0
+
+- One ChatGPT connector can now drive several of your machines (#81). `computer chatgpt fleet add <name> <ssh-target>` lists a machine
+  in `fleet.toml`; with members listed, the hub's `computer mcp serve` gives every tool an optional `machine` argument (an enum of
+  `local` and the members, default `local`) and adds one tool, `list_machines` (state `online`, `offline`, `pending-auth`,
+  `unreachable` or `disabled` with the reason, last seen, host name, OS and CPU, versions, memory, whether `write_pdf` works). A
+  call with `machine=<member>` is sent, minus `machine`, over one persistent `ssh` stdio session per member to
+  `computer mcp serve --local-only` there, so a PID survives between calls; sessions start on first use, restart after a failure,
+  close after `idle_seconds` and have a per-call timeout (`call_timeout`); an unreachable, slow or misconfigured member answers
+  with an `isError` result naming it and never delays another machine or `tools/list`. Answers of `start_process` and
+  `list_sessions` end with `[machine: <name>]`. Each forwarded call logs `machine`, tool, status and milliseconds to stderr, never
+  arguments or output. Without members in `fleet.toml` nothing changes.
+- The hub reaches members with a dedicated ed25519 key (`~/.config/computer/chatgpt/fleet/id_ed25519`, mode 600, only the public
+  half is ever printed), authorised on a member as
+  `command="<computer> mcp serve --local-only",restrict ssh-ed25519 ...` (proven against a real sshd: no other command, no pty, no
+  forwarding), with `StrictHostKeyChecking=yes` against a fleet `known_hosts` seeded from your own trusted host keys or from a
+  scanned fingerprint you compare and confirm by re-running with `--yes` (only the keys the first run showed, within 10 minutes,
+  are pinned). The session never reads your own ssh configuration (`-F /dev/null`, target resolved once with `ssh -G`), so none of
+  your keys can log the hub in: a member without the hub key is `pending-auth`. `authorized_keys` is rewritten through a temporary
+  file, never truncated in place, and login-shell noise is not mixed into it. `fleet add` on a listed member changes only the flags
+  given (new `--enabled`); `fleet add --disabled` never contacts the machine.
+- `computer chatgpt fleet install <name>` installs, in user space and without sudo, a pinned `uv` and (when `node` is missing or
+  older than Desktop Commander 0.3.2's 22.12) a pinned Node.js, both sha256-verified, then this release's `computer` and its
+  Desktop Commander lockfile install, then authorises the hub key last; a dry run without `--yes`, idempotent, and a missing `git`
+  or `curl` is reported before anything changes. `fleet remove [--revoke]` (a failed revoke removes the member anyway and exits 7
+  saying the key is still authorised), `fleet list`, `fleet status [--json] [--refresh]` (probe cached for 30 s; exit 3 on an
+  enabled member that is not online or has drifted, disabled members never fail it) and `fleet doctor` complete it; `status` reports version
+  drift of `computer` and Desktop Commander against the hub, per-machine memory and `write_pdf` availability (aarch64 has no
+  Chrome for Testing).
+- `computer mcp serve --local-only` is what a member runs: it never acts as a hub and reports its identity under
+  `_meta["computer/member"]` in the `initialize` answer. `tests/test_docs_sync.py` now also checks the README against sub-commands.
+- Hub hardening from review: cancelling a call to a member ends it at once; a call that names a machine other than `local` with no
+  member configured is refused instead of running on the hub; a `fleet.toml` edit that moves a member to another `ssh`, `user` or
+  `computer` replaces its session; `list_machines` runs one probe round at a time and reuses a status younger than 30 s; member
+  output is read buffered; a failure is attributed to ssh's own words from before the handshake only; `[settings]` timeouts must
+  be above 0 and at most 86400, counts may not be negative; `fleet/status.json` is written under a lock; units carry a custom
+  `XDG_CONFIG_HOME` like `XDG_DATA_HOME` (run `computer chatgpt init` again to refresh them).
+
 ## 0.5.0
 
 - ChatGPT's public and tunnel launchers select the new `computer mcp serve --terminal-only` profile. It exposes seven

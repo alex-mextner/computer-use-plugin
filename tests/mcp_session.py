@@ -11,18 +11,19 @@ import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from types import TracebackType
-from typing import Self, cast
+from typing import IO, Self, cast
 
 from computerlib.jsonvalue import as_dict, is_object
 
 
 class McpSession:
-    def __init__(self, argv: Sequence[str], env: Mapping[str, str]) -> None:
+    def __init__(self, argv: Sequence[str], env: Mapping[str, str], stderr: IO[bytes] | None = None) -> None:
         self.proc = subprocess.Popen(
-            list(argv), env=dict(env), stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True
+            list(argv), env=dict(env), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, start_new_session=True
         )
         self._buffer = bytearray()
         self._next_id = 0
+        self._early: dict[str, dict[str, object]] = {}  # responses that arrived while another one was awaited, by id
 
     def __enter__(self) -> Self:
         return self
@@ -50,25 +51,29 @@ class McpSession:
         self.send({"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params})
         return self.reply(self._next_id, method, timeout)
 
-    def reply(self, request_id: int, method: str, timeout: float) -> dict[str, object]:
+    def reply(self, request_id: int | str, method: str, timeout: float) -> dict[str, object]:
         """The `result` of the response to `request_id`, a request already sent (`method` names it in a failure)."""
         message = self.answer(request_id, method, timeout)
         assert is_object(message.get("result")), f"{method} failed: {message}"
         return as_dict(message["result"])
 
     def answer(self, request_id: object, method: str, timeout: float) -> dict[str, object]:
-        """The whole response (result or error) whose id is `request_id`; earlier lines with another id are skipped."""
+        """The whole response (result or error) whose id is `request_id`; a response with another id is kept for its own call."""
         assert self.proc.stdout is not None
         fd = self.proc.stdout.fileno()
         deadline = time.monotonic() + timeout
+        if (early := self._early.pop(json.dumps(request_id), None)) is not None:
+            return early
         while True:
             while b"\n" in self._buffer:
                 raw, _, rest = bytes(self._buffer).partition(b"\n")
                 self._buffer[:] = rest
                 with suppress(ValueError):
                     message = as_dict(json.loads(raw))
-                    if "id" in message and message["id"] == request_id and "method" not in message:
-                        return message
+                    if "id" in message and "method" not in message:
+                        if message["id"] == request_id:
+                            return message
+                        self._early[json.dumps(message["id"])] = message
             remaining = deadline - time.monotonic()
             ready, _, _ = select.select([fd], [], [], max(remaining, 0))
             assert remaining > 0 and ready, f"no answer to {method} within {timeout} s"

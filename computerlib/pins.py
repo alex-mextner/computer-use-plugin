@@ -12,6 +12,12 @@ PC.
 CPUs: Linux x86_64 and aarch64 (64-bit ARM boards such as an Odroid on a 64-bit OS). No 32-bit ARM: mcp-auth-proxy publishes Linux
 builds for amd64 and arm64 only (checked up to v2.10.6), so a cloudflared armhf pin alone could not run the stack; tunnel-client
 likewise ships amd64 and arm64 only. A missing pin is refused before anything is written (`init.require_pins`).
+FLEET MEMBERS (`computer chatgpt fleet install`): uv and Node.js are installed in user space from the tar.gz of the official
+release, pinned below (ARCHIVE_PINS) and verified with sha256sum before a single byte is unpacked. HOW TO BUMP: change version,
+url and sha256 together. uv: the `digest` GitHub publishes per asset (`gh api repos/astral-sh/uv/releases/tags/<tag>`) equals the
+asset's `.sha256` file. Node: the line of `https://nodejs.org/dist/v<ver>/SHASUMS256.txt` for the `-linux-x64.tar.gz` /
+`-linux-arm64.tar.gz` file. Take an LTS Node whose line satisfies the `engines.node` of Desktop Commander (NODE_MIN_VERSION; 0.3.2
+declares >=22.12.0).
 """
 
 from __future__ import annotations
@@ -103,6 +109,63 @@ ZIP_MEMBER_PINS: tuple[ZipMemberPin, ...] = (
         _TUNNEL_CLIENT_URL.format(arch="arm64"),
     ),
 )
+
+
+@dataclass(frozen=True)
+class ArchivePin:
+    """A tar.gz release installed on a fleet member. `version` is as the release names it (uv `0.13.10`, node `v24.22.3`)."""
+
+    name: str
+    version: str
+    machine: str
+    sha256: str
+    url: str
+
+
+# Desktop Commander 0.3.2 declares `engines: {node: ">=22.12.0"}`; an older node on a member is replaced by the pinned one.
+NODE_MIN_VERSION = (22, 12, 0)
+
+_UV_URL = "https://github.com/astral-sh/uv/releases/download/0.13.10/uv-{cpu}-unknown-linux-gnu.tar.gz"
+_NODE_URL = "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-{cpu}.tar.gz"
+
+ARCHIVE_PINS: tuple[ArchivePin, ...] = (
+    ArchivePin(
+        "uv",
+        "0.13.10",
+        "x86_64",
+        "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c",
+        _UV_URL.format(cpu="x86_64"),
+    ),
+    ArchivePin(
+        "uv",
+        "0.13.10",
+        "aarch64",
+        "14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2",
+        _UV_URL.format(cpu="aarch64"),
+    ),
+    ArchivePin(
+        "node",
+        "v24.22.3",
+        "x86_64",
+        "061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2",
+        _NODE_URL.format(cpu="x64"),
+    ),
+    ArchivePin(
+        "node",
+        "v24.22.3",
+        "aarch64",
+        "261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8",
+        _NODE_URL.format(cpu="arm64"),
+    ),
+)
+
+
+def archive_pin(name: str, machine: str) -> ArchivePin | None:
+    """The tar.gz pin of `name` for a member's `uname -m`, or None when none is pinned for that CPU (read at call time)."""
+    for pin in ARCHIVE_PINS:
+        if pin.name == name and pin.machine == machine:
+            return pin
+    return None
 
 
 def binary_pin(name: str, machine: str | None = None) -> BinaryPin | None:
