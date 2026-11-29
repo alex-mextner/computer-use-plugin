@@ -18,6 +18,8 @@ from pathlib import Path
 
 from agenttools_errors import ConfigError
 
+from computerlib.tomlquote import quote
+
 MODES = ("public", "tunnel")
 DEFAULT_MODE = "public"
 UNIT_PREFIX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -182,19 +184,10 @@ def load_settings() -> Settings:
     return parse_settings(path.read_text(encoding="utf-8")) if path.exists() else Settings()
 
 
-# TOML basic strings forbid raw control characters (U+0000-U+001F except tab, and U+007F): escape them all, with the backslash and
-# the quote. Everything else, non-BMP characters included, is valid UTF-8 in a basic string and is written as is.
-_ESCAPES = {code: f"\\u{code:04X}" for code in (*range(0x20), 0x7F)} | {ord("\\"): "\\\\", ord('"'): '\\"'}
-
-
-def _quote(value: str) -> str:
-    return '"' + value.translate(_ESCAPES) + '"'
-
-
 def render_settings(settings: Settings) -> str:
     lines = ["# computer chatgpt: non-secret settings (the login password is not here)."]
     for key, value in asdict(settings).items():
-        lines.append(f"{key} = {_quote(value) if isinstance(value, str) else value}")
+        lines.append(f"{key} = {quote(value) if isinstance(value, str) else value}")
     return "\n".join(lines) + "\n"
 
 

@@ -20,6 +20,9 @@ computerlib/            import package; dist name `hyper-computer`, command `com
   childexit.py          exit_like: a wrapper (`chatgpt quiet`, the `mcp serve` relay) ends the way its child ended
   dc_relay.py           the stdio relay `mcp serve` runs Desktop Commander behind: withholds feedback/surveys; ChatGPT selects
                         its terminal-only profile to withhold file tools, previews and UI-origin calls
+  fleet/                fleet mode (#81): config (fleet.toml), ssh (hub key, forced-command line, host keys), session (one ssh stdio
+                        session per member), hub (`machine` parameter, routing, list_machines), status (probe, cache, drift),
+                        identity (what a member reports), install (user-space bootstrap of a member over ssh)
   mcp_probe.py          real MCP handshake used by every adapter's status
   targets/<name>/       one package per target, exposes TARGET (self-registered, no registry to edit)
     <name>/commands/    one module per command exposing COMMAND (mcp: install, serve; claude: install, status, uninstall;

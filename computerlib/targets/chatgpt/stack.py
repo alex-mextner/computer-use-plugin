@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from computerlib.executable import computer_executable
-from computerlib.paths import explicit_data_home
+from computerlib.paths import explicit_config_home, explicit_data_home
 from computerlib.targets.chatgpt.settings import Layout, Settings
 
 SERVICES = ("bridge", "shim", "tunnel")
@@ -55,10 +55,12 @@ def module_launcher() -> Launcher:
 
 
 def core_environment() -> tuple[tuple[str, str], ...]:
-    """A custom XDG_DATA_HOME travels into the unit: the user manager does not have the shell's variables, and
-    `computer mcp serve` finds the managed Desktop Commander under it."""
-    data_home = explicit_data_home()
-    return (("XDG_DATA_HOME", str(data_home)),) if data_home is not None else ()
+    """A custom XDG_DATA_HOME and XDG_CONFIG_HOME travel into the unit: the user manager does not have the shell's variables,
+    `computer mcp serve` finds the managed Desktop Commander under the first, and the fleet (fleet.toml and the hub key, written
+    by `computer chatgpt fleet` under the shell's variables) under the second. Neither is set on the default directories, so
+    those units are unchanged."""
+    homes = (("XDG_DATA_HOME", explicit_data_home()), ("XDG_CONFIG_HOME", explicit_config_home()))
+    return tuple((name, str(path)) for name, path in homes if path is not None)
 
 
 def bridge(settings: Settings, layout: Layout, launcher: Launcher) -> Process:

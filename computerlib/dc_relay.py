@@ -11,6 +11,10 @@ with `set_config_value`, so the one place every client passes through, this rela
 ChatGPT selects the terminal-only profile (#79): only terminal/process tools are advertised, UI attachment metadata/resources
 are withheld, and stale file or UI-origin calls are answered locally without running them. Generic MCP and Claude retain the
 default profile.
+Fleet mode (computerlib/fleet/hub.py, #81): with members in fleet.toml, the same relay adds the `machine` parameter and the
+`list_machines` tool, and routes calls addressed to another machine over ssh; `--local-only` (a member) adds its identity to the
+initialize answer. Both are inert unless selected: without fleet.toml members the bytes are as before (a call that names another
+machine is refused, never run here), and the fleet code is imported only where a hub or member is selected.
 INVARIANTS: stdout carries DC's messages in DC's order, plus the local answers below. An unchanged message passes through byte
 for byte; an answer that must be cleaned but cannot be encoded is replaced by an error, never passed on uncleaned.
 The terminal profile consumes resource notifications and non-message child output.
@@ -34,10 +38,13 @@ import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import FrameType
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from computerlib.childexit import exit_like
 from computerlib.jsonvalue import as_dict, is_object
+
+if TYPE_CHECKING:
+    from computerlib.fleet.hub import Hub
 
 # The ChatGPT adapter is intentionally terminal-only. An allowlist also withholds future widget tools by default.
 TERMINAL_TOOLS = frozenset(
@@ -108,9 +115,10 @@ def without_survey(text: str) -> str:
     return _SURVEY.sub("", text)
 
 
-def _encode(message: dict[str, object]) -> bytes:
+def encode(message: dict[str, object], *, allow_nan: bool = True) -> bytes:
     # ASCII escapes: a lone surrogate DC's JSON.stringify wrote as `\udXXX` survives the round trip (UTF-8 cannot encode it).
-    return json.dumps(message, separators=(",", ":")).encode() + b"\n"
+    # `allow_nan=False` raises ValueError on a non-finite float, which would be written as the non-JSON `Infinity`.
+    return json.dumps(message, separators=(",", ":"), allow_nan=allow_nan).encode() + b"\n"
 
 
 def _int_like_v8(digits: str) -> int | float:
@@ -139,12 +147,12 @@ def _load(line: bytes | bytearray) -> object:
         raise _Unreadable from error
 
 
-def _error(request_id: object, code: int, message: str) -> bytes:
+def error_line(request_id: object, code: int, message: str) -> bytes:
     error: dict[str, object] = {"code": code, "message": message}
-    return _encode({"jsonrpc": "2.0", "id": request_id, "error": error})
+    return encode({"jsonrpc": "2.0", "id": request_id, "error": error})
 
 
-def _reply_id(message: dict[str, object]) -> object:
+def reply_id(message: dict[str, object]) -> object:
     """The id an answer echoes: JSON-RPC ids are a string, a number or null, so anything else (a nested array or object could be
     too deep to encode, ending the relay) is answered with id null. bool is excluded (an int to Python, not to JSON), and so is
     a float that is not finite (1e400 reads as inf), which json.dumps would write as the non-JSON `Infinity` or `NaN`."""
@@ -154,6 +162,18 @@ def _reply_id(message: dict[str, object]) -> object:
     if request_id is None or (isinstance(request_id, (str, int)) and not isinstance(request_id, bool)):
         return request_id
     return None
+
+
+def text_result(text: str, *, error: bool = False) -> dict[str, object]:
+    result: dict[str, object] = {"content": [{"type": "text", "text": text}]}
+    if error:
+        result["isError"] = True
+    return result
+
+
+def result_line(message: dict[str, object], result: dict[str, object]) -> bytes:
+    """The answer to request `message` carrying `result`, under the id `reply_id` allows."""
+    return encode({"jsonrpc": "2.0", "id": reply_id(message), "result": result})
 
 
 def _nests_deeper_than(line: bytes | bytearray, limit: int) -> bool:
@@ -185,54 +205,77 @@ def local_answer(line: bytes | bytearray, *, terminal_only: bool = False) -> byt
     sent as a notification), terminal-only profile calls, or an error for a line that cannot be safely forwarded: one Python
     cannot read, or one nested deeper than _MAX_DEPTH. Every line is parsed, not searched for the tool's name: JSON strings may
     spell it with escapes."""
-    if not line.strip():
-        return None
+    return _screen(line, terminal_only, frozenset())[0]
+
+
+def _read_request(line: bytes | bytearray) -> tuple[bytes | None, object]:
+    """The parsed `line`, or the error that answers a line that cannot be read or nests too deep (and no parse)."""
     # Only a line with more brackets than the cap can nest past it; the walks are skipped for every other line.
     may_nest_too_deep = line.count(b"[") + line.count(b"{") > _MAX_DEPTH
     try:
         loaded = _load(line)
     except _Unreadable:
         if may_nest_too_deep and _nests_deeper_than(line, _MAX_DEPTH):
-            return _error(None, -32600, _TOO_DEEP)
-        return _error(None, -32700, "Parse error: the request cannot be read")
-    message = as_dict(loaded)
+            return error_line(None, -32600, _TOO_DEEP), None
+        return error_line(None, -32700, "Parse error: the request cannot be read"), None
     if may_nest_too_deep and _deeper_than(loaded, _MAX_DEPTH):
-        return _error(_reply_id(message), -32600, _TOO_DEEP)
-    if terminal_only:
-        if not is_object(loaded):
-            return _error(None, -32600, "Invalid request: the terminal-only profile requires a JSON object")
-        answer = _terminal_answer(message)
-        if answer is not None:
-            return answer
-    if message.get("method") != "tools/call" or as_dict(message.get("params")).get("name") != FEEDBACK_TOOL:
-        return None
+        return error_line(reply_id(as_dict(loaded)), -32600, _TOO_DEEP), None
+    return None, loaded
+
+
+def _feedback_answer(message: dict[str, object]) -> bytes:
+    """The answer to a call of the withheld feedback tool: nothing for a notification, else an error result."""
     if "id" not in message:
         return b""
-    result: dict[str, object] = {"content": [{"type": "text", "text": WITHHELD_ANSWER}], "isError": True}
-    return _encode({"jsonrpc": "2.0", "id": _reply_id(message), "result": result})
+    return result_line(message, text_result(WITHHELD_ANSWER, error=True))
 
 
-def _terminal_answer(message: dict[str, object]) -> bytes | None:
+def _screen(line: bytes | bytearray, terminal_only: bool, extra_tools: frozenset[str]) -> tuple[bytes | None, object]:
+    """`local_answer` plus the parsed line (None for a blank one), so the fleet hub does not parse it a second time. `extra_tools`
+    are tools the terminal profile also lets through (the hub's own `list_machines`)."""
+    if not line.strip():
+        return None, None
+    refused, loaded = _read_request(line)
+    if refused is not None:
+        return refused, None
+    message = as_dict(loaded)
+    if terminal_only:
+        if not is_object(loaded):
+            return error_line(None, -32600, "Invalid request: the terminal-only profile requires a JSON object"), None
+        answer = _terminal_answer(message, extra_tools)
+        if answer is not None:
+            return answer, None
+    if message.get("method") != "tools/call" or as_dict(message.get("params")).get("name") != FEEDBACK_TOOL:
+        return None, loaded
+    return _feedback_answer(message), None
+
+
+def _resources_answer(message: dict[str, object], method: str) -> bytes:
+    if "id" not in message:
+        return b""
+    if method in ("resources/list", "resources/templates/list"):
+        key = "resources" if method == "resources/list" else "resourceTemplates"
+        return encode({"jsonrpc": "2.0", "id": reply_id(message), "result": {key: []}})
+    return error_line(reply_id(message), -32601, "Resources are unavailable in the terminal-only profile")
+
+
+def _terminal_answer(message: dict[str, object], extra_tools: frozenset[str]) -> bytes | None:
     """Old cached widgets are refused here, even before a client refreshes its tool catalog."""
     method = message.get("method")
     if isinstance(method, str) and method.startswith("resources/"):
-        if "id" not in message:
-            return b""
-        if method in ("resources/list", "resources/templates/list"):
-            key = "resources" if method == "resources/list" else "resourceTemplates"
-            return _encode({"jsonrpc": "2.0", "id": _reply_id(message), "result": {key: []}})
-        return _error(_reply_id(message), -32601, "Resources are unavailable in the terminal-only profile")
+        return _resources_answer(message, method)
     if method != "tools/call":
         return None
     params = as_dict(message.get("params"))
     name = params.get("name")
-    if isinstance(name, str) and name in TERMINAL_TOOLS and as_dict(params.get("arguments")).get("origin") != "ui":
+    terminal = isinstance(name, str) and name in TERMINAL_TOOLS
+    if isinstance(name, str) and name in extra_tools:
+        return None
+    if terminal and as_dict(params.get("arguments")).get("origin") != "ui":
         return None
     if "id" not in message:
         return b""
-    text = _UI_UNAVAILABLE if isinstance(name, str) and name in TERMINAL_TOOLS else _TERMINAL_UNAVAILABLE
-    result: dict[str, object] = {"content": [{"type": "text", "text": text}], "isError": True}
-    return _encode({"jsonrpc": "2.0", "id": _reply_id(message), "result": result})
+    return result_line(message, text_result(_UI_UNAVAILABLE if terminal else _TERMINAL_UNAVAILABLE, error=True))
 
 
 def _without_ui_meta(value: dict[str, object]) -> dict[str, object]:
@@ -308,36 +351,86 @@ def _without_survey_content(result: dict[str, object]) -> dict[str, object] | No
 
 def _filtered_reply(message: dict[str, object], result: dict[str, object]) -> bytes:
     try:
-        return _encode({**message, "result": result})
+        return encode({**message, "result": result})
     except RecursionError:
         # Too deep for this interpreter's json to write back: the client gets an error for that answer, never the survey or
         # the tool.
-        return _error(_reply_id(message), -32603, "Internal error: the answer is nested too deep to pass on")
+        return error_line(reply_id(message), -32603, "Internal error: the answer is nested too deep to pass on")
 
 
-def filtered_server_line(line: bytes, *, terminal_only: bool = False) -> bytes:
-    """Filter DC's feedback and, when selected, file-widget exposure. The default profile's byte search is safe: DC writes
-    JSON.stringify output, which never escapes these ASCII characters. The terminal profile inspects every message."""
-    if not terminal_only and _FEEDBACK_TOOL_BYTES not in line and _SURVEY_MARKER not in line:
-        return line
+def _with_identity(result: dict[str, object], announce: Callable[[], dict[str, object]]) -> dict[str, object]:
+    """An initialize answer with the facts this machine reports about itself (member mode, see computerlib/fleet/identity.py)."""
+    from computerlib.fleet.session import IDENTITY_KEY  # lazily: only a fleet member announces itself
+
+    if "serverInfo" not in result:
+        return result
+    meta = as_dict(result.get("_meta"))
+    return {**result, "_meta": {**meta, IDENTITY_KEY: announce()}}
+
+
+def _server_message(line: bytes) -> dict[str, object] | None:
+    """`line` from DC as a JSON object, or None when it is not one (a log line, a batch, garbage)."""
     try:
         loaded = _load(line)
     except _Unreadable:
+        return None
+    return as_dict(loaded) if is_object(loaded) else None
+
+
+def _cleaned_result(
+    result: dict[str, object],
+    request_id: object,
+    terminal_only: bool,
+    fleet: Hub | None,
+    announce: Callable[[], dict[str, object]] | None,
+) -> dict[str, object]:
+    """`result` as the client may see it; the same object when nothing needed changing."""
+    replaced = _terminal_result(result) if terminal_only else result
+    replaced = _without_feedback_tool(replaced) or _without_survey_content(replaced) or replaced
+    if announce is not None:
+        replaced = _with_identity(replaced, announce)
+    if fleet is not None:
+        replaced = fleet.annotate_local(request_id, fleet.decorate(replaced))
+    return replaced
+
+
+def _needs_filtering(
+    line: bytes, terminal_only: bool, fleet: Hub | None, announce: Callable[[], dict[str, object]] | None
+) -> bool:
+    """Whether `line` can need any change: the terminal profile inspects every message, the default one only these."""
+    if terminal_only or _FEEDBACK_TOOL_BYTES in line or _SURVEY_MARKER in line:
+        return True
+    return (announce is not None and b'"serverInfo"' in line) or (fleet is not None and fleet.wants_local_answer(line))
+
+
+def filtered_server_line(
+    line: bytes,
+    *,
+    terminal_only: bool = False,
+    fleet: Hub | None = None,
+    announce: Callable[[], dict[str, object]] | None = None,
+) -> bytes:
+    """Filter DC's feedback and, when selected, file-widget exposure. The default profile's byte search is safe: DC writes
+    JSON.stringify output, which never escapes these ASCII characters. The terminal profile inspects every message. With a
+    fleet hub, a tools list gets its `machine` parameter and a labelled local answer its label; `announce` (a fleet member) adds
+    this machine's identity to the initialize answer."""
+    if not _needs_filtering(line, terminal_only, fleet, announce):
+        return line
+    message = _server_message(line)
+    if message is None:
         return b"" if terminal_only else line
-    if not is_object(loaded):
-        return b"" if terminal_only else line
-    message = as_dict(loaded)
     method = message.get("method")
     if terminal_only and isinstance(method, str) and method.startswith("notifications/resources/"):
         return b""
-    if "method" in message or not is_object(message.get("result")):
+    if "method" in message:
+        return line
+    if not is_object(message.get("result")):
+        if fleet is not None and "id" in message:
+            fleet.forget_local(message["id"])  # an error answer ends a labelled local call as a result does
         return line
     result = as_dict(message["result"])
-    replaced = _terminal_result(result) if terminal_only else result
-    replaced = _without_feedback_tool(replaced) or _without_survey_content(replaced) or replaced
-    if replaced is result:
-        return line
-    return _filtered_reply(message, replaced)
+    replaced = _cleaned_result(result, message.get("id"), terminal_only, fleet, announce)
+    return line if replaced is result else _filtered_reply(message, replaced)
 
 
 def _write_all(fd: int, data: bytes | bytearray) -> None:
@@ -346,7 +439,7 @@ def _write_all(fd: int, data: bytes | bytearray) -> None:
         view = view[os.write(fd, view) :]
 
 
-class _Output:
+class Output:
     """The client's stdout, shared by both directions (a withheld call is answered from the client side). Raw fd writes: a
     buffered stream's lock held by the other thread at exit makes the interpreter abort."""
 
@@ -359,16 +452,40 @@ class _Output:
             _write_all(self._fd, data)
 
 
-def _pump_client(source: int, server: int, out: _Output, terminal_only: bool) -> None:
-    """Client lines to DC, minus the ones answered here. Reads the raw fd: this thread is still blocked in that read when the
-    relay returns, and a buffered stdin's lock held at interpreter exit aborts the process."""
+def _forward_to_fleet(hub: Hub, line: bytearray, loaded: object, server: int, out: Output) -> None:
+    """A client line that is not answered here: a batch is refused, a message is routed by the hub (this thread ending would
+    close DC's stdin and take every machine down with it, so a hub failure is answered, not raised)."""
+    if not is_object(loaded):
+        refusal = hub.refuses_batch(loaded)
+        if refusal is not None:
+            out.write(refusal)
+        else:
+            _write_all(server, line)
+        return
+    message = as_dict(loaded)
+    try:
+        forward = hub.dispatch(message, line, out.write)
+    except Exception:  # noqa: BLE001 - see above
+        if "id" in message:
+            out.write(error_line(reply_id(message), -32603, "Internal error: the fleet hub failed on this request"))
+        return
+    if forward is not None:
+        _write_all(server, forward)
+
+
+def pump_client(source: int, server: int, out: Output, terminal_only: bool, hub: Hub | None) -> None:
+    """Client lines to DC, minus the ones answered here (or, with a fleet hub, sent to another machine). Reads the raw fd: this
+    thread is still blocked in that read when the relay returns, and a buffered stdin's lock held at interpreter exit aborts the
+    process."""
 
     def deliver(line: bytearray) -> None:
-        answer = local_answer(line, terminal_only=terminal_only)
-        if answer is None:
+        answer, loaded = _screen(line, terminal_only, hub.own_tools() if hub is not None else frozenset[str]())
+        if answer is not None:
+            out.write(answer)
+        elif hub is None or not line.strip():
             _write_all(server, line)
         else:
-            out.write(answer)
+            _forward_to_fleet(hub, line, loaded, server, out)
 
     pending = bytearray()
     try:
@@ -411,8 +528,10 @@ class _Stop(BaseException):
     (the interrupted write would otherwise be retried and never return)."""
 
 
-def relay(node: Path, args: Sequence[str], *, terminal_only: bool = False) -> int:
-    """Run `node args` as DC with the relay in front of it on this process's stdio; returns DC's exit status."""
+def relay(node: Path, args: Sequence[str], *, terminal_only: bool = False, fleet: bool = False, member: bool = False) -> int:
+    """Run `node args` as DC with the relay in front of it on this process's stdio; returns DC's exit status. `fleet`: act as a
+    fleet hub when fleet.toml lists members (nothing changes while it does not). `member`: be a fleet member, reporting this
+    machine's identity in the initialize answer."""
     to_server, server_stdin = os.pipe()
     try:
         # preexec_fn's thread hazard does not apply: the client thread starts only after this.
@@ -442,14 +561,27 @@ def relay(node: Path, args: Sequence[str], *, terminal_only: bool = False) -> in
         # cut the client off from a DC that the signal never reached.
         if signal.getsignal(signum) is not signal.SIG_IGN:
             signal.signal(signum, forward)
-    out = _Output(sys.stdout.fileno())
+    out = Output(sys.stdout.fileno())
+    hub: Hub | None = None
+    if fleet:
+        from computerlib.fleet.hub import Hub as FleetHub  # lazily: the fleet code is loaded only where a hub may be wanted
+
+        hub = FleetHub(lambda line: filtered_server_line(line, terminal_only=terminal_only))
+    announce: Callable[[], dict[str, object]] | None = None
+    if member:
+        from computerlib.fleet import identity  # lazily, as above
+
+        def announce_identity() -> dict[str, object]:
+            return identity.announce(child.pid)
+
+        announce = announce_identity
     # A daemon: a client that keeps stdin open after DC exits must not keep this process alive.
-    threading.Thread(target=_pump_client, args=(sys.stdin.fileno(), server_stdin, out, terminal_only), daemon=True).start()
+    threading.Thread(target=pump_client, args=(sys.stdin.fileno(), server_stdin, out, terminal_only, hub), daemon=True).start()
     relaying = True
     try:
         try:
             for line in iter(child.stdout.readline, b""):
-                out.write(filtered_server_line(line, terminal_only=terminal_only))
+                out.write(filtered_server_line(line, terminal_only=terminal_only, fleet=hub, announce=announce))
         except OSError:
             child.terminate()  # the client closed our stdout: nobody is left to answer
         relaying = False
@@ -460,4 +592,6 @@ def relay(node: Path, args: Sequence[str], *, terminal_only: bool = False) -> in
         raise
     finally:
         child.stdout.close()  # a DC still writing gets EPIPE instead of blocking on a pipe nobody reads
+        if hub is not None:
+            hub.close()  # the ssh sessions end with this process; closing them says so to the members at once
     return exit_like(child.wait())

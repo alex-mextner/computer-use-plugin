@@ -4,6 +4,8 @@ INVARIANTS: nothing but MCP protocol is ever written to stdout (errors go to std
 recorded by `computer mcp install` is started by absolute path; Desktop Commander always runs with `--no-onboarding`; every
 client reaches it through `dc_relay.relay`, which hides `give_feedback_to_desktop_commander` and DC's survey requests (#24).
 ChatGPT selects `--terminal-only` to withhold file tools and interactive UI resources, including stale widget calls (#79).
+With members in fleet.toml (`computer chatgpt fleet`) it is a fleet hub (#81): every tool also takes `machine`;
+`--local-only` is what a member runs, never a hub.
 """
 
 from __future__ import annotations
@@ -31,12 +33,26 @@ def configure(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="expose terminal/process tools only, without file tools or interactive UI resources (used by ChatGPT)",
     )
+    parser.add_argument(
+        "--local-only",
+        action="store_true",
+        help=(
+            "never act as a fleet hub, and report this machine's identity in the initialize answer: what a fleet member runs "
+            "(the hub's ssh key is only allowed to start this)"
+        ),
+    )
 
 
 def run(args: argparse.Namespace) -> int:
     spec = launch_spec()
     sys.stdout.flush()
-    return relay(spec.node, [str(spec.entry), NO_ONBOARDING], terminal_only=args.terminal_only)
+    return relay(
+        spec.node,
+        [str(spec.entry), NO_ONBOARDING],
+        terminal_only=args.terminal_only,
+        fleet=not args.local_only,
+        member=args.local_only,
+    )
 
 
 COMMAND = Command(

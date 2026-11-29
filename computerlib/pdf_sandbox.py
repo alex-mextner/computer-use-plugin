@@ -117,6 +117,16 @@ def _pdf_chrome(home: Path) -> Path | None:
     return _cache_dir(home) / _NOT_YET_DOWNLOADED / "chrome-linux64" / "chrome"
 
 
+def browser_present(home: Path | None = None) -> bool:
+    """Whether a Chrome for write_pdf exists on this machine: Desktop Commander's own cache, puppeteer's default cache (where
+    `computer mcp install` puts the one it downloads) or a system Chrome. False on CPUs puppeteer has no Chrome build for."""
+    home = home if home is not None else Path.home()
+    cached = list(_cache_dir(home).glob("*/chrome-linux64/chrome")) or list(
+        (home / ".cache" / "puppeteer").glob("chrome/*/chrome-linux*/chrome")
+    )
+    return bool(cached) or any(os.path.exists(path) for path in SYSTEM_CHROMES)
+
+
 def _loaded(path: Path) -> bool:
     return path.is_file() and not path.name.startswith(".") and not path.name.endswith(_SKIPPED_SUFFIXES)
 

@@ -5,6 +5,7 @@ from typing import IO
 
 import pytest
 
+from computerlib.targets.chatgpt.processes import processes
 from computerlib.targets.chatgpt.settings import Layout, Settings
 from computerlib.targets.chatgpt.stack import Process, stack
 from computerlib.targets.chatgpt.units import exec_quote, managed_prefixes, render_unit, unit_name
@@ -53,6 +54,31 @@ def test_a_custom_data_home_travels_into_the_bridge_unit(monkeypatch: pytest.Mon
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     bridge = _units(Settings(hostname="h.example.test"))["computer-chatgpt-bridge.service"]
     assert f'Environment="XDG_DATA_HOME={tmp_path / "data"}"' in bridge
+
+
+def test_a_custom_config_home_travels_into_the_bridge_unit_beside_the_data_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # `computer mcp serve` reads fleet.toml from the config home; the user manager does not have the shell's variables.
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "my config"))
+    bridge = _units(Settings(hostname="h.example.test"))["computer-chatgpt-bridge.service"]
+    assert f'Environment="XDG_CONFIG_HOME={tmp_path / "my config"}"' in bridge
+    assert f'Environment="XDG_DATA_HOME={tmp_path / "data"}"' in bridge
+
+
+def test_a_custom_config_home_travels_into_the_tunnel_client_unit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    settings = Settings(hostname="h.example.test", mode="tunnel", tunnel_id="t-1")
+    (unit,) = (render_unit(p, settings.unit_prefix) for p in processes(settings, Layout.of(settings), LAUNCHER))
+    assert f'Environment="XDG_CONFIG_HOME={tmp_path / "cfg"}"' in unit
+
+
+def test_the_units_do_not_change_for_a_user_on_the_default_directories(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", "relative/dir")  # ignored, as the XDG spec requires
+    assert "Environment=" not in _units(Settings(hostname="h.example.test", tunnel_name="t"))["computer-chatgpt-bridge.service"]
+    settings = Settings(hostname="h.example.test", mode="tunnel", tunnel_id="t-1")
+    assert "XDG_" not in "".join(render_unit(p, settings.unit_prefix) for p in processes(settings, Layout.of(settings), LAUNCHER))
 
 
 def test_every_unit_keeps_retrying_for_ever_and_starts_at_boot() -> None:
