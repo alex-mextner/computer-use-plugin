@@ -58,34 +58,13 @@ def test_install_runs_npm_ci_from_the_bundled_lock_and_records_node(toolchain: P
     assert npm_args[:2] == ["ci", "--ignore-scripts"]
     # Hoisted whatever the user's npmrc says, so the platform ripgrep package sits where the activation check looks.
     assert "--install-strategy=hoisted" in npm_args and "--include=optional" in npm_args
-    # Only puppeteer's browser download runs, with the recorded node, in the finished tree.
-    assert (toolchain / "node.log").read_text().split() == [str(tree), str(tree / "node_modules/puppeteer/install.mjs")]
+    # Install scripts are off, so puppeteer's browser download never runs: node is only asked for its platform and version.
     # npm ci ran in a staging directory of this attempt that then became the tree, never in a tree a client may be launching.
     assert npm_args[npm_args.index("--prefix") + 1].startswith(str(root / "trees" / f".staging-{LOCK_SHA256}-"))
     assert sorted(path.name for path in (root / "trees").iterdir()) == [LOCK_SHA256]
     # npm ci installed from exactly the bundled lock, next to the bundled package.json it must agree with.
     assert (toolchain / "npm-lock.json").read_bytes() == lock
     assert (tree / "package.json").read_bytes() == package_json
-
-
-@pytest.mark.parametrize("failure", [{"FAKE_BROWSER_EXIT": "1"}, {"FAKE_BROWSER_MISSING": "1"}])
-def test_a_failed_browser_download_only_warns(
-    toolchain: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    failure: dict[str, str],
-) -> None:
-    # Both the script failing and the script exiting 0 after a swallowed download error (no browser afterwards) count.
-    for name, value in failure.items():
-        monkeypatch.setenv(name, value)
-    assert main(["mcp", "install"]) == 0
-    out = capsys.readouterr().out
-    assert "warning: the browser for PDF output was not downloaded (browser download failed)" in out
-    # The command it names runs from the tree: puppeteer loads a `.puppeteerrc.cjs` from the working directory as code.
-    assert f"re-run `cd {tree_dir(tmp_path / 'home')} && " in out
-    assert "install.mjs" in out
-    assert launch_spec().entry == tree_dir(tmp_path / "home") / ENTRY
 
 
 def test_the_bundled_lock_pins_desktop_commander_and_every_package_below_it() -> None:
@@ -186,8 +165,6 @@ def test_a_lost_record_reuses_the_complete_tree_without_npm(toolchain: Path, tmp
     assert main(["mcp", "install"]) == 0
     assert len((toolchain / "npm.log").read_text().splitlines()) == 1
     assert launch_spec().entry == tree_dir(tmp_path / "home") / ENTRY
-    # An install interrupted after promoting the tree never reached the browser download, so a reuse runs it too.
-    assert len((toolchain / "node.log").read_text().splitlines()) == 2
 
 
 def test_a_lost_record_with_an_incomplete_tree_rebuilds_it_as_a_new_generation(toolchain: Path, tmp_path: Path) -> None:
@@ -538,78 +515,6 @@ def test_a_ctrl_c_the_moment_npm_starts_still_stops_it(
     assert not _running(started[0])
     assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
     assert not any((managed_dir(tmp_path / "home") / "trees").iterdir())
-
-
-def test_a_timed_out_browser_download_stops_its_children(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    bin_dir = tmp_path / "bin"
-    unzip = tmp_path / "unzip.pid"
-    # Like puppeteer's download: node starts an unzip child, and the download outlasts the timeout.
-    fake_node(bin_dir, browser_side_effect=f'/bin/sleep 60 & echo $! > "{unzip}"; exec /bin/sleep 60')
-    fake_npm(bin_dir)
-    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
-    monkeypatch.setattr("computerlib.desktop_commander._NPM_TIMEOUT_SECONDS", 2)
-    assert main(["mcp", "install"]) == 0
-    assert "warning: the browser for PDF output was not downloaded" in capsys.readouterr().out
-    assert _eventually(lambda: not _running(int(unzip.read_text())))
-
-
-@pytest.mark.parametrize(
-    ("caller", "npm_setting", "expected"),
-    [
-        ("", "--use-system-ca", "--use-system-ca"),
-        ("--max-old-space-size=4096", "--use-system-ca", "--use-system-ca"),  # npm replaces it: options could conflict
-        ("--max-old-space-size=4096", "null", "--max-old-space-size=4096"),  # npm's unset default
-        ("", "null", ""),
-    ],
-)
-def test_npms_node_options_reach_the_browser_download(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller: str, npm_setting: str, expected: str
-) -> None:
-    bin_dir = tmp_path / "bin"
-    seen = tmp_path / "node-options"
-    fake_node(bin_dir, browser_side_effect=f'echo "$NODE_OPTIONS" > "{seen}"')
-    fake_npm(bin_dir)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
-    monkeypatch.setenv("FAKE_NPM_CONFIG", npm_setting)  # what `node-options=` in an npmrc makes npm answer
-    if caller:
-        monkeypatch.setenv("NODE_OPTIONS", caller)
-    else:
-        monkeypatch.delenv("NODE_OPTIONS", raising=False)
-    assert main(["mcp", "install"]) == 0
-    assert seen.read_text().strip() == expected
-    # Asked as npm ci ran: from the caller's directory, with the tree as the prefix.
-    tree = tree_dir(tmp_path / "home")
-    asked = (bin_dir / "npm-config.log").read_text().split()
-    assert asked == [str(Path.cwd()), "config", "get", "node-options", "--prefix", str(tree)]
-
-
-def test_npms_node_options_are_found_through_a_relative_userconfig_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    bin_dir = tmp_path / "bin"
-    seen = tmp_path / "node-options"
-    fake_node(bin_dir, browser_side_effect=f'echo "$NODE_OPTIONS" > "{seen}"')
-    fake_npm(bin_dir)
-    (tmp_path / "proxy.npmrc").write_text("node-options=--use-system-ca\n")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
-    monkeypatch.delenv("FAKE_NPM_CONFIG", raising=False)
-    monkeypatch.setenv("NPM_CONFIG_USERCONFIG", "proxy.npmrc")  # npm resolves it against the directory it runs in
-    assert main(["mcp", "install"]) == 0
-    assert seen.read_text().strip() == "--use-system-ca"
-
-
-def test_npms_node_options_are_found_through_a_relative_path_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    bin_dir = tmp_path / "bin"
-    seen = tmp_path / "node-options"
-    fake_node(bin_dir, browser_side_effect=f'echo "$NODE_OPTIONS" > "{seen}"')
-    fake_npm(bin_dir)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("PATH", "bin:/usr/bin:/bin")  # found only from the caller's directory, as npm itself was
-    monkeypatch.setenv("FAKE_NPM_CONFIG", "--use-system-ca")
-    assert main(["mcp", "install"]) == 0
-    assert seen.read_text().strip() == "--use-system-ca"
 
 
 @pytest.mark.parametrize("tree", ["../../elsewhere", None, "a" * 64 + "/.."])

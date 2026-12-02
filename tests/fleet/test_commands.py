@@ -228,7 +228,7 @@ def _engine_that_authorises(
             computer_path=computer,
             computer_version=package_version(),
             actions=("did the work",),
-            warnings=("the PDF browser was not downloaded",),
+            warnings=("a minor warning",),
             suggested_idle_seconds=suggested,
             authorized=authorised,
         )
@@ -258,7 +258,7 @@ def test_install_records_the_absolute_computer_path_and_a_small_board_idle_time_
     monkeypatch.setattr(install, "install_member", _engine_that_authorises(alpha, True, 90))
     code, out = run(capsys, "install", "alpha", "--yes")
     assert code == 0
-    assert "did the work" in out and "warning: the PDF browser was not downloaded" in out and "online" in out
+    assert "did the work" in out and "warning: a minor warning" in out and "online" in out
     saved = fleet_config.load().member("alpha")
     assert saved is not None and saved.computer == str(alpha.bin_dir / "computer") and saved.idle_seconds == 90
 

@@ -295,11 +295,11 @@ def test_another_computer_on_path_is_reported_and_the_pinned_one_made(kit: Kit) 
 
 def test_desktop_commander_warnings_are_warnings_not_errors(kit: Kit) -> None:
     kit.home.joinpath("mcp-install.sh").write_text(
-        'echo "installed desktop-commander 0.3.2"\necho "warning: write_pdf is unavailable: no Chrome for linux arm64"\n'
+        'echo "installed desktop-commander 0.3.2"\necho "warning: something minor went wrong"\n'
     )
     report, _ = kit.install()
     assert report is not None
-    assert "write_pdf is unavailable: no Chrome for linux arm64" in report.warnings
+    assert "something minor went wrong" in report.warnings
     assert report.authorized  # the hub key is still authorised: shell, file and search tools work
 
 

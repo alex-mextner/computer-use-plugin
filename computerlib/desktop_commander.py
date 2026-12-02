@@ -10,13 +10,14 @@ current at install time so launching needs no PATH (a desktop app autostarts wit
 installed from; `install()` is idempotent and runs npm only when the pinned version or that lock is absent.
 Each lock gets its own tree, `trees/<lock sha256>`, built by npm ci in a staging directory of its own per attempt and switched to
 by rewriting `install.json`: npm ci deletes node_modules before downloading, so it never runs in the tree `serve` launches, and a
-failed install leaves the working one in place. npm and puppeteer's browser download run in a session of their own that is
+failed install leaves the working one in place. npm runs in a session of its own that is
 stopped as a whole on a timeout, Ctrl-C, SIGTERM or SIGHUP; an npm that outlived a SIGKILLed installer holds its staging
 directory's `.writer.lock`, so that directory is never reused and is deleted only once nothing writes into it.
 Older trees (and the node_modules of a pre-lock install) are never deleted by this code: a client started from one may still be
 running and loading files from it; remove them by hand once clients restarted.
 Install scripts stay off: Desktop Commander's postinstall only sends an installation ping and re-checks ripgrep (which comes
-from a platform package, no script needed), puppeteer would download a browser nothing uses, fsevents is macOS only.
+from a platform package, no script needed), puppeteer's would download a Chrome that nothing here uses (`computer` does not
+provide `write_pdf`), fsevents is macOS only.
 """
 
 from __future__ import annotations
@@ -26,7 +27,6 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -50,7 +50,7 @@ from computerlib.pins import DESKTOP_COMMANDER_PACKAGE, DESKTOP_COMMANDER_VERSIO
 EXPECTED_TOOLS = ("start_process", "read_file", "write_file")
 
 _NPM_TIMEOUT_SECONDS = 900
-# How often a running npm or browser download is checked for a held Ctrl-C or termination; also bounds how late one is acted on.
+# How often a running npm is checked for a held Ctrl-C or termination; also bounds how late one is acted on.
 _POLL_SECONDS = 0.1
 # How long a stop waits to reap its killed session before giving up on a child that left the session and keeps its pipes.
 _REAP_GRACE_SECONDS = 5
@@ -316,47 +316,11 @@ def _install_pinned() -> str:
             tree = _trees_dir() / f"{lock_sha256}-{time.time_ns()}"
         if not _is_complete(tree, platform):  # a complete tree of this lock (only the record was lost) is reused as it is
             _install_tree(_require("npm"), node, platform, package_json, lock, tree)
-        # Also for a reused tree: an install interrupted after the tree was promoted never got to the browser download.
-        browser_warning = _install_browser(node, tree)
         # Writing the record is the switch: until here `serve` keeps launching the previous, complete tree. Nothing older is
         # deleted or moved: a client started from it may run for days (this tool restarts none), and Desktop Commander keeps
         # loading files and its ripgrep binary from its tree.
         _write_record(node, lock_sha256, tree)
-    report = f"installed desktop-commander {DESKTOP_COMMANDER_VERSION} in {install_dir()}"
-    return f"{report}\nwarning: {browser_warning}" if browser_warning else report
-
-
-def _install_browser(node: str, tree: Path) -> str | None:
-    """Run only puppeteer's own browser download (its install script, which `--ignore-scripts` skipped); a warning on failure.
-
-    Desktop Commander's write_pdf launches puppeteer without a browser path when its own lookup and download find nothing, and
-    puppeteer then uses the browser this puts in its default cache (~/.cache/puppeteer), as the pre-lock `npm install` did.
-    The shell and file tools do not need it, so a failure only warns."""
-    script = tree / "node_modules" / "puppeteer" / "install.mjs"
-    # From the tree: run from the caller's directory, puppeteer would load a `.puppeteerrc.cjs` found there as code.
-    fix = f"re-run `cd {shlex.quote(str(tree))} && {shlex.quote(node)} {shlex.quote(str(script))}` once the network is back"
-    fix += " (only PDF output needs it)"
-    env = _browser_env(node, tree)
-    try:
-        # Its own session, stopped as a whole: on a timeout the unzip child would otherwise keep writing the browser cache.
-        done = _run_session([node, str(script)], env=env, cwd=tree, timeout=_NPM_TIMEOUT_SECONDS)
-        # The script prints a failed download and still exits 0, so ask puppeteer whether its browser is really there.
-        check = subprocess.run(
-            [node, "-e", _BROWSER_PRESENT_JS, str(tree / "node_modules" / "puppeteer")],
-            # The tree, not the caller's directory: puppeteer loads a `.puppeteerrc.cjs` from the working directory as code.
-            cwd=tree,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return f"the browser for PDF output was not downloaded ({error}); {fix}"
-    if done.returncode != 0 or check.returncode != 0:
-        detail = (done.stderr or done.stdout or check.stderr).strip()[-300:] or f"exit {done.returncode}"
-        return f"the browser for PDF output was not downloaded ({detail}); {fix}"
-    return None
+    return f"installed desktop-commander {DESKTOP_COMMANDER_VERSION} in {install_dir()}"
 
 
 def _node_first_env(node: str) -> dict[str, str]:
@@ -364,43 +328,13 @@ def _node_first_env(node: str) -> dict[str, str]:
     return {**os.environ, "PATH": f"{os.path.dirname(node)}{os.pathsep}{os.environ.get('PATH', '')}"}
 
 
-def _browser_env(node: str, tree: Path) -> dict[str, str]:
-    """The environment npm gave puppeteer's postinstall: npm sets NODE_OPTIONS to its `node-options` setting (an npmrc's
-    `node-options=--use-system-ca` behind a TLS-intercepting proxy) for scripts, which the direct node call would drop. Set, it
-    replaces the caller's NODE_OPTIONS as under npm: appended, one of them could conflict with it (`--use-openssl-ca` and
-    `--use-bundled-ca`) and node would refuse to start."""
-    env = _node_first_env(node)
-    found = shutil.which("npm")
-    if found is None:  # a reused tree needs no npm; without one there is no npm setting to honour either
-        return env
-    try:
-        # From the caller's directory with the tree as the prefix, as npm ci ran: a relative userconfig or globalconfig path
-        # (NPM_CONFIG_USERCONFIG=.npmrc) resolves where the user meant it, and the project npmrc is the tree's (none), not one
-        # of a project the caller happens to stand in. Like npm ci's, the default global npmrc is then the tree's too.
-        done = subprocess.run(
-            # Absolute, as `_require` made npm ci's: a bare name (an empty PATH entry) would be looked up again on node's PATH.
-            [os.path.abspath(found), "config", "get", "node-options", "--prefix", str(tree)],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return env  # the download may well work without it; if not, its own warning says so
-    configured = done.stdout.strip()
-    if done.returncode == 0 and configured not in ("", "null", "undefined"):  # npm prints `null` for the unset default
-        env["NODE_OPTIONS"] = configured
-    return env
-
-
 def _run_session(
     command: Sequence[str], *, env: dict[str, str], cwd: Path | None, timeout: float, pass_fds: Sequence[int] = ()
 ) -> subprocess.CompletedProcess[str]:
     """Run `command` in a session of its own and stop that whole session on any way out: a timeout, Ctrl-C, SIGTERM.
 
-    npm and puppeteer's download start children, and killing only the direct child would leave them writing (into the
-    staging prefix, into the browser cache) after the install lock is released. Ctrl-C and terminations are held for the whole
+    npm starts children, and killing only the direct child would leave them writing (into the
+    staging prefix) after the install lock is released. Ctrl-C and terminations are held for the whole
     run and raised only between polls, where the session is in hand: raised inside Popen or inside the stop before the kill,
     they would leave it running. Raises subprocess.TimeoutExpired."""
     deadline = time.monotonic() + timeout
@@ -446,13 +380,6 @@ def _stop_session(proc: subprocess.Popen[str]) -> None:
             return
         if _TERMINATION.interrupts != interrupts or time.monotonic() >= grace_ends:
             return
-
-
-# Exit 0 only when the browser puppeteer launches by default (no executablePath) exists; executablePath() is async in v25.
-_BROWSER_PRESENT_JS = (
-    "Promise.resolve(require(process.argv[1]).executablePath())"
-    ".then((path) => process.exit(require('fs').existsSync(path) ? 0 : 1), () => process.exit(1))"
-)
 
 
 def _node_platform(node: str) -> tuple[str, str]:

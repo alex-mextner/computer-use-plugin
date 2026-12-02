@@ -23,21 +23,15 @@ def fake_node(
     *stub_args: str,
     exec_path: Path | None = None,
     version: str = "24.0.0",
-    browser_side_effect: str = "",
     stub: Path = STUB_SERVER,
 ) -> Path:
-    """A `node` that answers `-p` with its exec path (default itself) and version, logs a run of puppeteer's `install.mjs` to
-    `node.log` next to itself, runs the shell snippet `browser_side_effect` (exit `$FAKE_BROWSER_EXIT`, default 0), answers the
-    browser check (`-e`) with 1 when `$FAKE_BROWSER_MISSING` is set, and is otherwise the stub MCP server."""
+    """A `node` that answers `-p` with its exec path (default itself) and version, and is otherwise the stub MCP server."""
     path = directory / "node"
     reported = exec_path if exec_path is not None else path
     return write_executable(
         path,
         '#!/bin/sh\ncase "$1 $2" in "-p "*process.platform*) echo "linux x64"; exit 0;; esac\n'
         f'if [ "$1" = "-p" ]; then echo "{reported}"; echo "{version}"; exit 0; fi\n'
-        f'case "$1" in */install.mjs) echo "$PWD $@" >> "{directory}/node.log"; {browser_side_effect}\n'
-        'echo "browser download failed" >&2; exit "${FAKE_BROWSER_EXIT:-0}";; esac\n'
-        'if [ "$1" = "-e" ]; then [ -z "$FAKE_BROWSER_MISSING" ]; exit $?; fi\n'
         f'exec "{sys.executable}" "{stub}" "$@" {" ".join(stub_args)}\n',
     )
 
@@ -45,9 +39,7 @@ def fake_node(
 def fake_npm(
     directory: Path, *, mode: Literal["ok", "fail", "no_files", "hang"] = "ok", fail_with: str = "", side_effect: str = ""
 ) -> Path:
-    """An `npm` that answers `npm config get` with `$FAKE_NPM_CONFIG`, else with the `node-options=` line of the file
-    `$NPM_CONFIG_USERCONFIG` names (a relative path resolves against its working directory, as npm's does), else `null` (npm's
-    unset), after logging its directory and argv to `npm-config.log`, and otherwise, like `npm ci`, first deletes the prefix's
+    """An `npm` that, like `npm ci`, first deletes the prefix's
     node_modules, then logs its argv, keeps the package-lock.json it found in the prefix as `npm-lock.json` next to itself, and
     lays out the package files `npm ci --prefix <dir>` would.
 
@@ -56,10 +48,6 @@ def fake_npm(
     """
     start = (
         "#!/bin/sh\n"
-        f'if [ "$1 $2" = "config get" ]; then echo "$PWD $@" >> "{directory}/npm-config.log"\n'
-        '  if [ -z "$FAKE_NPM_CONFIG" ] && [ -f "$NPM_CONFIG_USERCONFIG" ]; then\n'
-        "    sed -n 's/^node-options=//p' \"$NPM_CONFIG_USERCONFIG\"; exit 0; fi\n"
-        '  echo "${FAKE_NPM_CONFIG:-null}"; exit 0; fi\n'
         'os="${npm_config_os:-linux}"; cpu="${npm_config_cpu:-x64}"\n'
         'for arg in "$@"; do if [ "$take" = 1 ]; then prefix="$arg"; fi; take=0; [ "$arg" = "--prefix" ] && take=1\n'
         '  case "$arg" in --os=*) os="${arg#--os=}";; --cpu=*) cpu="${arg#--cpu=}";; esac; done\n'
