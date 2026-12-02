@@ -43,7 +43,6 @@ _STATUS_COLUMNS = (
     "os / cpu",
     "free mem",
     "session rss",
-    "write_pdf",
 )
 
 
@@ -340,7 +339,6 @@ def _row(status: fleet_status.MemberStatus, member: Member) -> list[str]:
         f"{status.os or '-'} / {status.arch or '-'}",
         f"{status.mem_available_mb} MB" if status.mem_available_mb is not None else "-",
         f"{status.rss_mb} MB" if status.rss_mb is not None else "-",
-        (status.write_pdf or "-").split(":")[0],
     ]
     return [ssh.plain(cell) for cell in cells]  # a member's own words: the column widths are measured on what is shown
 
@@ -383,14 +381,12 @@ def member_statuses(members: tuple[Member, ...], *, refresh: bool) -> list[fleet
 
 
 def _details(s: fleet_status.MemberStatus) -> list[str]:
-    """The lines under the table for one member: why it is not online, how it drifted, what write_pdf cannot do."""
+    """The lines under the table for one member: why it is not online and how it drifted."""
     lines = [f"  {s.name}: {s.reason}"] if s.reason else []
     lines += [
         f"  {s.name}: DRIFT {note}; `computer chatgpt fleet install {s.name} --yes` brings it to the hub's release"
         for note in s.drift
     ]
-    if s.write_pdf and s.write_pdf != "ok":
-        lines.append(f"  {s.name}: write_pdf {s.write_pdf}")
     return lines
 
 

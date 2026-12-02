@@ -130,13 +130,13 @@ def test_status_reports_version_drift_and_fails(world: FleetWorld, capsys: pytes
     assert "fleet install old --yes" in out
 
 
-def test_status_names_what_write_pdf_cannot_do_instead_of_failing(world: FleetWorld, capsys: pytest.CaptureFixture[str]) -> None:
+def test_status_does_not_report_write_pdf(world: FleetWorld, capsys: pytest.CaptureFixture[str]) -> None:
     alpha = world.add_member("alpha")
     run(capsys, "add", "alpha", "alpha")
     authorize(alpha, ssh.public_key())
     code, out = run(capsys, "status", "--json")
     row = json.loads(out)["members"][0]
-    assert code == 0 and row["write_pdf"].startswith("unavailable: no Chrome")
+    assert code == 0 and "write_pdf" not in row
 
 
 def test_list_shows_members_without_touching_the_network(world: FleetWorld, capsys: pytest.CaptureFixture[str]) -> None:
@@ -228,7 +228,7 @@ def _engine_that_authorises(
             computer_path=computer,
             computer_version=package_version(),
             actions=("did the work",),
-            warnings=("write_pdf is unavailable here",),
+            warnings=("the PDF browser was not downloaded",),
             suggested_idle_seconds=suggested,
             authorized=authorised,
         )
@@ -258,7 +258,7 @@ def test_install_records_the_absolute_computer_path_and_a_small_board_idle_time_
     monkeypatch.setattr(install, "install_member", _engine_that_authorises(alpha, True, 90))
     code, out = run(capsys, "install", "alpha", "--yes")
     assert code == 0
-    assert "did the work" in out and "warning: write_pdf is unavailable here" in out and "online" in out
+    assert "did the work" in out and "warning: the PDF browser was not downloaded" in out and "online" in out
     saved = fleet_config.load().member("alpha")
     assert saved is not None and saved.computer == str(alpha.bin_dir / "computer") and saved.idle_seconds == 90
 
@@ -575,7 +575,6 @@ def test_text_from_a_member_is_stripped_of_control_characters_before_it_is_print
         hostname=evil,
         os="Li\nnux",
         arch="x86\x00",
-        write_pdf=f"unavailable: {evil}",
         drift=(f"computer {evil}",),
     )
     member = fleet_config.Member("a", "a")

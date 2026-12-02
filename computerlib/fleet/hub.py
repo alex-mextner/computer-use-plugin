@@ -90,8 +90,8 @@ LIST_MACHINES_TOOL: dict[str, object] = {
     "description": (
         "List the machines this connection can run tools on. Every other tool takes an optional `machine` argument naming one of "
         "them (default `local`). Returns, for each machine: name, state (online, starting, offline, pending-auth, unreachable or "
-        "disabled), the reason when it is not online, when it was last seen, hostname, OS and CPU, versions, free memory and "
-        "whether write_pdf works. `starting` means the machine is still waking up (a cold start can take half a minute): it is "
+        "disabled), the reason when it is not online, when it was last seen, hostname, OS and CPU, versions and free memory. "
+        "`starting` means the machine is still waking up (a cold start can take half a minute): it is "
         "not down, so call list_machines again shortly. Call it before starting work on another machine, and "
         "when a call to a machine fails."
     ),
@@ -864,7 +864,7 @@ class Hub:
                 del self._sessions[name]
 
     def _here(self) -> Identity:
-        """This machine's identity, gathered at most once per cache age (it parses AppArmor profiles)."""
+        """This machine's identity, gathered at most once per cache age."""
         now = time.monotonic()
         if self._local_identity is None or now - self._local_identity[0] >= fleet_status.CACHE_MAX_AGE:
             self._local_identity = (now, gather())
@@ -886,7 +886,6 @@ class Hub:
                 "computer_version": here.computer_version,
                 "memory_available_mb": here.mem_available_mb,
                 "session_memory_mb": here.rss_mb,
-                "write_pdf": here.write_pdf,
             }
             rows: list[dict[str, object]] = [{k: v for k, v in local.items() if v is not None}]
             rows += self._member_rows(config, deadline)
@@ -967,7 +966,6 @@ def _row_of(status: fleet_status.MemberStatus) -> dict[str, object]:
         "desktop_commander_version": status.dc_version,
         "memory_available_mb": status.mem_available_mb,
         "session_memory_mb": status.rss_mb,
-        "write_pdf": status.write_pdf,
     }
     row.update({key: value for key, value in optional.items() if value is not None})
     if status.drift:

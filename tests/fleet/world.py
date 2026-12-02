@@ -18,12 +18,8 @@ from tests.fakes import MINIMAL_PATH, fake_node, fake_npm, write_executable
 
 FAKE_SSH = Path(__file__).with_name("fake_ssh.py")
 STUB_MEMBER = Path(__file__).with_name("stub_member.py")
-# The member is the real CLI in a subprocess of its own, which sees the HOST's Chrome (CI images ship one): a member has none, so
-# `write_pdf` is `unavailable` there whatever machine the tests run on. (The root conftest patches only the pytest process.)
-MEMBER_BOOT = (
-    "import sys; from computerlib import pdf_sandbox; pdf_sandbox.SYSTEM_CHROMES = (); "
-    "from computerlib.cli import main; sys.exit(main())"
-)
+# The member is the real CLI in a subprocess of its own.
+MEMBER_BOOT = "import sys; from computerlib.cli import main; sys.exit(main())"
 
 
 @dataclass(frozen=True)

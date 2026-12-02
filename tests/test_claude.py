@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 from agenttools_errors import MissingTargetError
 
-from computerlib import pdf_sandbox
 from computerlib.cli import main
 from computerlib.targets.claude import autostart
 from tests.fakes import fake_computer, fake_node, fake_npm, write_executable
@@ -185,41 +184,8 @@ def test_status_healthy_after_install(computer_bin: Path, claude_binary: Path, c
     capsys.readouterr()
     assert main(["claude", "status"]) == 0
     out = capsys.readouterr().out
-    assert "3 tools" in out
+    assert "3 tools" in out and "pdf" not in out
     assert "start_process" in out
-
-
-def test_status_warns_about_the_pdf_sandbox_without_failing(
-    computer_bin: Path, claude_binary: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    pdf_sandbox.RESTRICTION_FILE.write_text("1\n")  # a scratch file (conftest), as Ubuntu 23.10+ sets it
-    monkeypatch.setattr(pdf_sandbox, "SYSTEM_CHROMES", ())
-    assert main(["claude", "install"]) == 0
-    assert "warning: write_pdf cannot start Chrome" in capsys.readouterr().out
-    assert main(["claude", "status"]) == 0
-    out = capsys.readouterr().out
-    assert "[warn] pdf: write_pdf cannot start Chrome" in out and "       fix: as root, add an AppArmor profile" in out
-
-
-def test_status_checks_the_pdf_sandbox_under_the_home_of_the_entry(
-    computer_bin: Path,
-    claude_binary: Path,
-    config_path: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Desktop Commander keeps its Chrome under the HOME the entry gives it, so that is where status looks."""
-    pdf_sandbox.RESTRICTION_FILE.write_text("1\n")
-    monkeypatch.setattr(pdf_sandbox, "SYSTEM_CHROMES", ())
-    assert main(["claude", "install"]) == 0
-    data = json.loads(config_path.read_text())
-    server_home = tmp_path / "server-home"
-    data["mcpServers"]["desktop-commander"].setdefault("env", {})["HOME"] = str(server_home)
-    seed_config(config_path, data)
-    capsys.readouterr()
-    main(["claude", "status"])
-    assert f"downloads into {server_home}/.claude-server-commander/puppeteer-cache/chrome)" in capsys.readouterr().out
 
 
 def test_status_unhealthy_without_config(computer_bin: Path, claude_binary: Path) -> None:

@@ -201,7 +201,6 @@ def test_doctor_names_what_is_wrong_and_how_to_fix_it_without_changing_anything(
     result = run_cli(capsys, "doctor", "--local")
     assert result.code == 3
     assert "[FAIL] login password" in result.out and "chmod 600" in result.out
-    assert "PDF browser sandbox" not in result.out
     assert "[FAIL] computer-chatgpt-bridge.service active" in result.out
     assert "run `computer chatgpt start`" in result.out
     assert [c for c in machine.calls()[len(before) :] if not c.startswith("show ")] == []

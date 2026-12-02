@@ -41,7 +41,6 @@ from types import FrameType
 
 from agenttools_errors import AgentToolError, MissingDepError, MissingTargetError, NetworkError
 
-from computerlib import pdf_sandbox
 from computerlib.fileio import atomic_write
 from computerlib.jsonvalue import as_dict, is_object
 from computerlib.paths import data_home
@@ -288,10 +287,7 @@ def _real_node(found: str) -> str:
 def install() -> str:
     """Make the pinned install present and return its report, with a `warning:` line per problem it found. Raises
     AgentToolError (127 no node/npm, 7 network)."""
-    report = _install_pinned()
-    # Also for an install that was already there: the restriction and the profiles can change between runs.
-    sandbox = pdf_sandbox.problem()
-    return f"{report}\nwarning: {sandbox.detail}; fix: {sandbox.fix}" if sandbox else report
+    return _install_pinned()
 
 
 def _install_pinned() -> str:

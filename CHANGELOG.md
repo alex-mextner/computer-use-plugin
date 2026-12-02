@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.2
+
+- `computer` no longer reports `write_pdf` or AppArmor as a gap (#94). Removed: the AppArmor/userns detector (`pdf_sandbox`), the
+  `warning:` it added to `computer mcp install` (so `computer claude install` and `computer chatgpt install`), the `[warn] pdf:` line
+  of `computer claude status`, the `write_pdf` column and detail line of `computer chatgpt fleet status`, and the `write_pdf` field of
+  `list_machines`, of `fleet status --json` and of a member's identity under `_meta["computer/member"]`. The terminal-only ChatGPT
+  profile already withheld `write_pdf` (it is not in `TERMINAL_TOOLS`) and still does. Nothing on a machine's OS (an AppArmor
+  profile) is needed or touched. The puppeteer browser download of `mcp install` stays and still only warns on failure.
+
 ## 0.6.1
 
 - `list_machines` no longer reports a slow-starting machine as unreachable (#88). Its probe used `min(connect_timeout, 10 s)`, so a
