@@ -22,9 +22,15 @@ error, never left to end the thread that reads the client. Sessions start lazily
 `idle_seconds` without a call (a memory-tight member keeps no Desktop Commander it is not using; the PIDs of a closed session are
 gone, which the README says). A session belongs to the member as fleet.toml described it when it started: another ssh target,
 user or `computer` path, or a removal, closes it. One log line per forwarded call goes to stderr (machine, tool, status,
-milliseconds; never arguments or output). A fleet.toml edit is picked up within a second, so `fleet add` needs no restart (the
-model sees the new `machine` values when the client refreshes the tool list). `list_machines` runs one probe round at a time and
-reuses a status younger than fleet_status.CACHE_MAX_AGE; it never counts as a use of a session.
+milliseconds; never arguments or output). A fleet.toml edit is picked up within a second, so `fleet add` takes effect in this
+process without a restart; the connector's public tools/list has been seen to stay stale until the bridge is restarted (the README
+says so, ticket #87). `list_machines` runs one probe round at a time and probes the members concurrently, each handshake limited
+by connect_timeout (a cold start of a small board takes tens of seconds, so no shorter cap is applied). It answers by a deadline
+counted from the call's arrival (connect_timeout plus a few seconds, never over _MAX_ROUND_SECONDS) whatever a member does: a
+member whose probe still runs is `starting` while a handshake may still be going on and `unreachable` (stuck) once the probe has
+outlived one. Its outcome is filed for the next call, and that probe is waited for again, never doubled. A member whose call is
+starting its session is `starting` too and is not probed meanwhile (a call that arrives while a probe runs does start its own
+handshake). A status younger than fleet_status.CACHE_MAX_AGE is reused; `list_machines` never counts as a use of a session.
 """
 
 from __future__ import annotations
@@ -35,10 +41,11 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Generator
+from concurrent.futures import Future, wait
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import cast
 
 from computerlib import package_version
@@ -67,7 +74,12 @@ MAX_IN_FLIGHT = 64
 _MAX_LOCAL_CALLS = 1024
 _RELOAD_SECONDS = 1.0
 _PING_SECONDS = 5.0
-_PROBE_SECONDS = 10.0
+# What a list_machines round may take beyond connect_timeout (each handshake's own limit): a hung open session first costs a ping
+# (_PING_SECONDS), and the ssh of the session it closes a few seconds. A probe still running after that is stuck.
+_ROUND_SLACK_SECONDS = 10.0
+# Whatever connect_timeout says, a round ends before the connector's request limit (about 100 s through Cloudflare) cuts the call
+# and with it the rows of the members that are fine: the members still being probed are reported as they stand.
+_MAX_ROUND_SECONDS = 80.0
 _REAP_MAX = 5.0
 _REAP_MIN = 0.25
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -77,10 +89,11 @@ LIST_MACHINES_TOOL: dict[str, object] = {
     "name": LIST_MACHINES,
     "description": (
         "List the machines this connection can run tools on. Every other tool takes an optional `machine` argument naming one of "
-        "them (default `local`). Returns, for each machine: name, state (online, offline, pending-auth, unreachable or "
+        "them (default `local`). Returns, for each machine: name, state (online, starting, offline, pending-auth, unreachable or "
         "disabled), the reason when it is not online, when it was last seen, hostname, OS and CPU, versions, free memory and "
-        "whether write_pdf "
-        "works. Call it before starting work on another machine, and when a call to a machine fails."
+        "whether write_pdf works. `starting` means the machine is still waking up (a cold start can take half a minute): it is "
+        "not down, so call list_machines again shortly. Call it before starting work on another machine, and "
+        "when a call to a machine fails."
     ),
     "inputSchema": {"type": "object", "properties": {}},
     "annotations": {
@@ -133,6 +146,16 @@ class _Open:
     session: MemberSession
 
 
+@dataclass
+class _Probe:
+    """The worker that answers `list_machines` for one member: a later round waits for it while it runs instead of starting
+    another handshake (or another thread blocked on a member that stopped reading)."""
+
+    member: Member
+    future: Future[dict[str, object]]
+    began: float
+
+
 class Hub:
     def __init__(self, finish: Callable[[bytes], bytes]) -> None:
         """`finish` is the relay's own cleaning of a server line (survey text, the terminal profile): what a member's answer goes
@@ -158,6 +181,8 @@ class Hub:
         self._reaper: threading.Thread | None = None
         self._closing = threading.Event()
         self._warned: set[str] = set()
+        self._handshakes: dict[str, list[float]] = {}  # per member, when each handshake of a call in flight began (monotonic)
+        self._probes: dict[str, _Probe] = {}  # the list_machines workers; read and written only under _machines_lock
 
     # ---- configuration --------------------------------------------------------------------------------------------------
 
@@ -571,34 +596,62 @@ class Hub:
                     return self._use(opened.session)
                 if opened is not None:
                     stale = self._sessions.pop(member.name).session  # dead, or started for another description of the member
-            if stale is not None:
-                stale.close()
-            if not member.enabled:
-                raise MemberError(DISABLED, member.note or "disabled in fleet.toml (enabled = false)")
-            session = MemberSession(member.name, session_argv(member))
-            began = time.monotonic()
-            try:
-                result = session.start(package_version(), self.config().connect_timeout)
-            except MemberError as error:
-                self._remember(fleet_status.failed(member.name, error, time.time(), self._status.get(member.name)))
-                raise
-            except Exception:
-                session.close()  # whatever else went wrong (an unusable timeout): the ssh process is not left behind
-                raise
-            if not _same_route(self.config().member(member.name), member):
-                session.close()  # fleet.toml changed while it started: this session is of a member that no longer exists
-                raise MemberError(
-                    UNREACHABLE, f"{member.name} was removed or changed in fleet.toml while its session started; retry the call"
-                )
-            status = fleet_status.status_of_result(member.name, result, round((time.monotonic() - began) * 1000), time.time())
-            self._remember(status)
-            if status.drift:
-                self._warn_once(f"{member.name} differs from the hub: {'; '.join(status.drift)}")
+            # From closing the old session on: a look in between must not probe a second time.
+            with self._handshaking(member.name):
+                if stale is not None:
+                    stale.close()
+                if not member.enabled:
+                    raise MemberError(DISABLED, member.note or "disabled in fleet.toml (enabled = false)")
+                return self._open_session(member)
+
+    def _open_session(self, member: Member) -> MemberSession:
+        """Start, register and hand out a new session of `member`; the caller holds the member's lock and counts the handshake."""
+        session = MemberSession(member.name, session_argv(member))
+        began = time.monotonic()
+        try:
+            result = session.start(package_version(), self.config().connect_timeout)
+        except MemberError as error:
+            self._remember(fleet_status.failed(member.name, error, time.time(), self._status.get(member.name)))
+            raise
+        except Exception:
+            session.close()  # whatever else went wrong (an unusable timeout): the ssh process is not left behind
+            raise
+        if not _same_route(self.config().member(member.name), member):
+            session.close()  # fleet.toml changed while it started: this session is of a member that no longer exists
+            raise MemberError(
+                UNREACHABLE, f"{member.name} was removed or changed in fleet.toml while its session started; retry the call"
+            )
+        status = fleet_status.status_of_result(member.name, result, round((time.monotonic() - began) * 1000), time.time())
+        self._remember(status)
+        if status.drift:
+            self._warn_once(f"{member.name} differs from the hub: {'; '.join(status.drift)}")
+        with self._state_lock:
+            self._sessions[member.name] = _Open(member, session)
+            self._use(session)
+        self._ensure_reaper()
+        return session
+
+    @contextlib.contextmanager
+    def _handshaking(self, name: str) -> Generator[None]:
+        """Count a handshake with `name` as in flight (a call starting its session): `list_machines` then reports the member
+        `starting` and does not probe it, which would start a second Desktop Commander on it."""
+        began = time.monotonic()
+        with self._state_lock:
+            self._handshakes.setdefault(name, []).append(began)
+        try:
+            yield
+        finally:
             with self._state_lock:
-                self._sessions[member.name] = _Open(member, session)
-                self._use(session)
-            self._ensure_reaper()
-            return session
+                running = self._handshakes[name]
+                running.remove(began)
+                if not running:
+                    del self._handshakes[name]
+
+    def _handshake_age(self, name: str) -> float | None:
+        """Seconds the oldest handshake in flight with `name` has been running; None when there is none."""
+        with self._state_lock:
+            running = self._handshakes.get(name)
+            return time.monotonic() - min(running) if running else None
 
     @staticmethod
     def _use(session: MemberSession) -> MemberSession:
@@ -730,40 +783,44 @@ class Hub:
             return False
         return session is None or session.alive()
 
-    def _machine_row(self, config: FleetConfig, member: Member) -> dict[str, object]:
-        now = time.time()
+    def _session_of(self, member: Member) -> MemberSession | None:
+        """The open session of `member` as fleet.toml describes it now, alive or not; None when there is none."""
         with self._state_lock:
             opened = self._sessions.get(member.name)
-        session = opened.session if opened is not None and _same_route(member, opened.member) else None
+        return opened.session if opened is not None and _same_route(member, opened.member) else None
+
+    def _known_status(self, config: FleetConfig, member: Member) -> fleet_status.MemberStatus | None:
+        """What `list_machines` can say about `member` without probing it: disabled, a call starting its session, or a status
+        young enough to trust. None: a probe is needed."""
+        now = time.time()
+        session = self._session_of(member)
         previous = self._status.get(member.name)
-        status: fleet_status.MemberStatus
         if not member.enabled:
             status = fleet_status.disabled(member, now)
             self._remember(status)
-        elif previous is not None and self._reusable(previous, session, now):
-            status = previous  # what `fleet status` also trusts: a probe starts a Desktop Commander on the member
-        else:
-            status = self._probe(config, member, session, previous, now)
-            self._remember(status)
-        row: dict[str, object] = {"name": status.name, "state": status.state, "online": status.online}
-        if status.reason:
-            row["reason"] = status.reason
-        optional: dict[str, object] = {
-            "last_seen": _iso(status.last_seen),
-            "latency_ms": status.latency_ms,
-            "hostname": status.hostname,
-            "os": status.os,
-            "arch": status.arch,
-            "computer_version": status.computer_version,
-            "desktop_commander_version": status.dc_version,
-            "memory_available_mb": status.mem_available_mb,
-            "session_memory_mb": status.rss_mb,
-            "write_pdf": status.write_pdf,
-        }
-        row.update({key: value for key, value in optional.items() if value is not None})
-        if status.drift:
-            row["version_drift"] = list(status.drift)
-        return row
+            return status
+        age = None if session is not None and session.alive() else self._handshake_age(member.name)
+        if age is not None:
+            # A call is starting this member's session: a probe would start a second Desktop Commander, and whatever status was
+            # cached is about to be replaced. Never filed: it is no outcome.
+            return fleet_status.starting(member.name, _starting_reason(config, age), now, previous)
+        if previous is not None and self._reusable(previous, session, now):
+            return previous  # what `fleet status` also trusts: a probe starts a Desktop Commander on the member
+        return None
+
+    def _probe_and_file(self, config: FleetConfig, member: Member) -> dict[str, object]:
+        """The worker of one member: probe it, file the outcome, answer with its row."""
+        now = time.time()
+        before = self._status.get(member.name)
+        status = self._probe(config, member, self._session_of(member), before, now)
+        # A worker outlives its round. Its verdict is filed only if fleet.toml still describes this member the same way and
+        # nothing newer was filed meanwhile (a call that opened a session): a late failure must not hide a member that now works.
+        if _same_route(self.config().member(member.name), member):
+            if self._status.get(member.name) is before:
+                self._remember(status)
+            else:
+                status = self._status.get(member.name) or status
+        return _row_of(status)
 
     def _probe(
         self,
@@ -774,7 +831,11 @@ class Hub:
         now: float,
     ) -> fleet_status.MemberStatus:
         # The session's idle clock is not touched: a list_machines is no use of the member, and polling it would keep a session
-        # the reaper is there to close.
+        # the reaper is there to close. A session that died by itself is forgotten first: left registered, `_reusable` would
+        # refuse every status beside it and each list_machines would probe again.
+        if session is not None and not session.alive():
+            self._discard(member.name, session)
+            session = None
         if session is not None and session.alive() and previous is not None and previous.online:
             began = time.monotonic()
             try:
@@ -784,14 +845,23 @@ class Hub:
                     # A call keeps it busy, and a busy member answers a ping late: slow, not dead. Closing would kill that call.
                     busy = f"busy: a call is running and it did not answer a ping within {_PING_SECONDS:g} s (not closed)"
                     return replace(previous, reason=busy)
-                session.close()
+                self._discard(member.name, session)
             except MemberError:
-                session.close()
+                self._discard(member.name, session)
             else:
                 return replace(
                     previous, reason="", checked_at=now, last_seen=now, latency_ms=round((time.monotonic() - began) * 1000)
                 )
-        return fleet_status.probe(member, min(config.connect_timeout, _PROBE_SECONDS), previous)
+        return fleet_status.probe(member, config.connect_timeout, previous)
+
+    def _discard(self, name: str, session: MemberSession) -> None:
+        """Close a session that did not answer and forget it: left registered, it would keep every fresh status from being reused
+        (`_reusable` refuses a dead session's) until the reaper's idle limit, and each `list_machines` would probe again."""
+        session.close()
+        with self._state_lock:
+            opened = self._sessions.get(name)
+            if opened is not None and opened.session is session:
+                del self._sessions[name]
 
     def _here(self) -> Identity:
         """This machine's identity, gathered at most once per cache age (it parses AppArmor profiles)."""
@@ -801,6 +871,8 @@ class Hub:
         return self._local_identity[1]
 
     def _machines_result(self, config: FleetConfig) -> dict[str, object]:
+        # The deadline is taken when the call arrives: waiting behind another round spends it, so queued calls never add up.
+        deadline = time.monotonic() + min(config.connect_timeout + _ROUND_SLACK_SECONDS, _MAX_ROUND_SECONDS)
         with self._machines_lock:  # one probe round at a time: calls that queued behind it find its statuses fresh
             here = self._here()
             local: dict[str, object] = {
@@ -817,15 +889,105 @@ class Hub:
                 "write_pdf": here.write_pdf,
             }
             rows: list[dict[str, object]] = [{k: v for k, v in local.items() if v is not None}]
-            if config.members:
-                with ThreadPoolExecutor(max_workers=len(config.members)) as pool:
-                    pending = [pool.submit(self._machine_row, config, member) for member in config.members]
-                    rows += [row.result() for row in pending]
+            rows += self._member_rows(config, deadline)
         return text_result(json.dumps({"default": LOCAL, "machines": rows}, indent=1))
+
+    def _member_rows(self, config: FleetConfig, deadline: float) -> list[dict[str, object]]:
+        """A row per member (the caller holds `_machines_lock`). What is known is answered at once; the others are probed at the
+        same time and waited for until `deadline`. A member whose probe has not ended by then is `starting`, or `unreachable` when
+        the probe has outlived everything a handshake may take; its worker goes on and files the outcome for the next call."""
+        self._probes = {name: probe for name, probe in self._probes.items() if config.member(name) is not None}
+        rows: dict[str, dict[str, object]] = {}
+        probing: list[tuple[Member, _Probe]] = []
+        for member in config.members:
+            known = self._known_status(config, member)
+            if known is not None:
+                rows[member.name] = _row_of(known)
+            else:
+                probing.append((member, self._probe_of(config, member)))
+        wait([probe.future for _, probe in probing], timeout=max(0.0, deadline - time.monotonic()))
+        now = time.monotonic()
+        for member, probe in probing:
+            rows[member.name] = (
+                probe.future.result() if probe.future.done() else self._unfinished_row(config, member, now - probe.began)
+            )
+        return [rows[member.name] for member in config.members]
+
+    def _probe_of(self, config: FleetConfig, member: Member) -> _Probe:
+        """The worker probing `member`: the one an earlier round left running for the same description of the member while it
+        lasts, else a new one. A model that keeps asking therefore never piles up handshakes on a member, nor threads blocked on
+        one that stopped reading."""
+        running = self._probes.get(member.name)
+        if running is None or running.future.done() or not _same_route(member, running.member):
+            work = partial(self._probe_and_file, config, member)
+            running = _Probe(member, _in_daemon_thread(work, f"fleet-list-{member.name}"), time.monotonic())
+            self._probes[member.name] = running
+        return running
+
+    def _unfinished_row(self, config: FleetConfig, member: Member, age: float) -> dict[str, object]:
+        """The row of a member whose probe still runs after `age` seconds: waking up while that is within what a handshake may
+        take (a ping, then connect_timeout), stuck after it. Never filed: it is no outcome."""
+        previous = self._status.get(member.name)
+        if age > config.connect_timeout + _PING_SECONDS:
+            stuck = MemberError(UNREACHABLE, _stuck_reason(member, config, age))
+            return _row_of(fleet_status.failed(member.name, stuck, time.time(), previous))
+        return _row_of(fleet_status.starting(member.name, _starting_reason(config, age), time.time(), previous))
 
 
 def _unknown_machine(machine: object, names: list[str]) -> str:
     return f"unknown machine {machine!r}: valid machines are {', '.join(names)}. Use list_machines to see which are online."
+
+
+def _starting_reason(config: FleetConfig, seconds: float) -> str:
+    return (
+        f"the handshake has not ended yet ({seconds:.0f} s so far, connect_timeout {config.connect_timeout:g} s): the machine is "
+        "starting, not unreachable; ask again shortly"
+    )
+
+
+def _stuck_reason(member: Member, config: FleetConfig, seconds: float) -> str:
+    return (
+        f"the hub's probe of {member.name} has been running for {seconds:.0f} s, more than a ping and connect_timeout "
+        f"({config.connect_timeout:g} s) allow: ssh or the machine's Desktop Commander does not answer"
+    )
+
+
+def _row_of(status: fleet_status.MemberStatus) -> dict[str, object]:
+    """What `list_machines` says about one member."""
+    row: dict[str, object] = {"name": status.name, "state": status.state, "online": status.online}
+    if status.reason:
+        row["reason"] = status.reason
+    optional: dict[str, object] = {
+        "last_seen": _iso(status.last_seen),
+        "latency_ms": status.latency_ms,
+        "hostname": status.hostname,
+        "os": status.os,
+        "arch": status.arch,
+        "computer_version": status.computer_version,
+        "desktop_commander_version": status.dc_version,
+        "memory_available_mb": status.mem_available_mb,
+        "session_memory_mb": status.rss_mb,
+        "write_pdf": status.write_pdf,
+    }
+    row.update({key: value for key, value in optional.items() if value is not None})
+    if status.drift:
+        row["version_drift"] = list(status.drift)
+    return row
+
+
+def _in_daemon_thread[T](work: Callable[[], T], name: str) -> Future[T]:
+    """`work` running on a daemon thread, its outcome (value or exception) in the returned future. Unlike an executor's worker, a
+    thread still waiting on a member when the hub ends does not hold the interpreter's exit."""
+    future: Future[T] = Future()
+
+    def run() -> None:
+        try:
+            future.set_result(work())
+        except BaseException as error:  # noqa: BLE001 - whatever ended it is the caller's to see, through the future
+            future.set_exception(error)
+
+    threading.Thread(target=run, daemon=True, name=name).start()
+    return future
 
 
 class _CallFailed(Exception):

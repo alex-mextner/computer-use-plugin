@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.1
+
+- `list_machines` no longer reports a slow-starting machine as unreachable (#88). Its probe used `min(connect_timeout, 10 s)`, so a
+  cold start of 12-21 s (a small aarch64 board whose Desktop Commander has just been stopped by `idle_seconds`) was cut off at 10 s
+  whatever `[settings] connect_timeout` said. The probe now waits `connect_timeout`, the same limit a call to that machine uses.
+  The probes run at once and the call answers within `connect_timeout` + 10 s (never more than 80 s, counted from when the call
+  arrives) whatever a machine does. A machine that a call is already starting, or whose probe is still within what a handshake
+  may take when the call has to answer, has the new state `starting` ("waking up, ask again shortly", not `unreachable`); a probe
+  that has run longer than a ping plus `connect_timeout` is `unreachable` and says the probe is stuck. A probe still running is
+  never started twice on a machine, and its outcome is kept for the next call (a probe is now stamped when its handshake ends, not
+  when it began, so a 40 s cold start is still fresh enough to be reused). A handshake that does not end within `connect_timeout`
+  is `unreachable` and the reason always names the timeout. A session that did not answer a ping is now forgotten, not left
+  registered beside the status of the probe that replaced it.
+- README: `fleet add`, `fleet remove` and `fleet install` need a bridge restart (`systemctl --user restart
+  computer-chatgpt-bridge`, or `<unit-prefix>-bridge`) before the public `tools/list` shows `machine` and `list_machines` (#87). The
+  old claim that no restart is needed was wrong. A restart ends all member sessions and can answer one request 502.
+
 ## 0.6.0
 
 - One ChatGPT connector can now drive several of your machines (#81). `computer chatgpt fleet add <name> <ssh-target>` lists a machine

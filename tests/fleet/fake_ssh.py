@@ -3,7 +3,8 @@
 Layout under $FAKE_FLEET_ROOT: `members/<target>/` is one machine: `home/` (its HOME; `.ssh/authorized_keys` is read like sshd
 reads it), `bin/` (its PATH, first), `host_key` + `host_key.pub` (its host key), an optional `banner` file (text written to
 stdout before the command runs, like a noisy login shell) and an optional `mode` file: `down` (no route: connection timed out),
-`refused` (connection refused), `hang` (never answers), `denied` (every key refused).
+`refused` (connection refused), `hang` (never answers), `denied` (every key refused), `slow:<seconds>` (logs in, then the
+command starts only after that long: a cold start of the member's Desktop Commander).
 A target without a directory does not resolve.
 What it emulates, because the fleet's security rests on it:
   * the identities ssh OFFERS are the `-i` key plus every `IdentityFile` of the ssh configuration in force (`-F <file>`; `-F
@@ -71,6 +72,13 @@ def fail(message: str, code: int = 255) -> NoReturn:
 def blob(text: str) -> str | None:
     found = re.search(r"\bssh-ed25519 ([A-Za-z0-9+/=]+)", text)
     return found.group(1) if found else None
+
+
+def delay_by_mode(member: Path) -> None:
+    """`slow:<seconds>`: a member whose Desktop Commander takes that long to answer once logged in (a cold node start)."""
+    mode = (member / "mode").read_text().strip() if (member / "mode").exists() else "ok"
+    if mode.startswith("slow:"):
+        time.sleep(float(mode.removeprefix("slow:")))
 
 
 def refuse_by_mode(member: Path, target: str) -> None:
@@ -243,6 +251,7 @@ def main() -> None:
         fail(f"ultra@{target}: Permission denied (publickey,password).")
     home = member / "home"
     forced = forced_command(home, reached, offered_identities(resolved, options))
+    delay_by_mode(member)
     env = {**os.environ, "HOME": str(home), "PATH": f"{member / 'bin'}:/usr/bin:/bin", "FAKE_SSH_TARGET": target}
     if forced is not None:
         env["SSH_ORIGINAL_COMMAND"] = " ".join(remote)
