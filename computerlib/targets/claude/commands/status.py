@@ -3,7 +3,7 @@
 INVARIANTS: never changes the user's config or autostart files (the handshake does start the real server, which keeps its own
 state under its home directory); the handshake runs the configured command as a bare-PATH autostart would (HOME, a minimal PATH
 and the entry's own env), so a pass here means a pass at login; exit 0 only when every check passes, 3 otherwise; whether Claude
-is running, and whether AppArmor keeps write_pdf's Chrome from starting its sandbox (`pdf_sandbox`), are informational.
+is running is informational.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ from typing import cast
 
 from agenttools_errors import AgentToolError
 
-from computerlib import pdf_sandbox
 from computerlib.commandtree import Command
 from computerlib.desktop_commander import EXPECTED_TOOLS
 from computerlib.jsonvalue import as_dict
@@ -81,16 +80,6 @@ def _check_server(report: list[tuple[bool, str]]) -> None:
         report.append((True, f"handshake: {summary}"))
 
 
-def _server_home() -> Path:
-    """The HOME Desktop Commander gets at login (the entry's env.HOME, else this user's); write_pdf's Chrome lives under it."""
-    try:
-        current = config.load()
-    except AgentToolError:
-        return Path.home()
-    spec = as_dict(config.entry(current)) if current is not None else {}
-    return Path(_autostart_environment(spec.get("env"))["HOME"])
-
-
 def run(_args: argparse.Namespace) -> int:
     report: list[tuple[bool, str]] = []
     _check_server(report)
@@ -101,10 +90,6 @@ def run(_args: argparse.Namespace) -> int:
     for ok, line in report:
         print(f"[{'ok' if ok else 'FAIL'}] {line}")
     print(f"[info] Claude Desktop running: {'yes' if claude_running() else 'no'}")
-    sandbox = pdf_sandbox.problem(_server_home())
-    if sandbox is not None:
-        print(f"[warn] pdf: {sandbox.detail}")
-        print(f"       fix: {sandbox.fix}")
     return 0 if all(ok for ok, _ in report) else 3
 
 

@@ -8,7 +8,6 @@ public to probe.
 Checks: configuration, pinned installs (digest and exec bit of every binary), password file mode, unit files up to date, units
 active and lingering, local probes (shim, proxy), the 401 challenge through the shim, the cloudflared readiness endpoint, and
 (unless --local) the same challenge through the public URL. Exit 0 when all pass, 3 otherwise. `--json` prints the list.
-The terminal-only ChatGPT profile has no write_pdf tool, so its optional browser sandbox is not a health requirement.
 """
 
 from __future__ import annotations

@@ -51,7 +51,6 @@ class MemberStatus:
     mem_total_mb: int | None = None
     mem_available_mb: int | None = None
     rss_mb: int | None = None
-    write_pdf: str | None = None
     drift: tuple[str, ...] = field(default=())
 
     @property
@@ -98,7 +97,6 @@ def status_of_result(name: str, result: dict[str, object], latency_ms: int, now:
         mem_total_mb=_int(meta.get("mem_total_mb")),
         mem_available_mb=_int(meta.get("mem_available_mb")),
         rss_mb=_int(meta.get("rss_mb")),
-        write_pdf=_str(meta.get("write_pdf")),
         drift=drift_of(computer_version, dc_version),
     )
 

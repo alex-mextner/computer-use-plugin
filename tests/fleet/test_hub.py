@@ -247,7 +247,7 @@ def test_list_machines_reports_state_and_reason_for_every_kind_of_member(setup: 
     alpha = rows["alpha"]
     assert alpha["state"] == "online" and alpha["online"] is True
     assert alpha["computer_version"] == package_version() and alpha["desktop_commander_version"] == "0.3.2"
-    assert {"hostname", "os", "arch", "last_seen", "latency_ms", "write_pdf"} <= alpha.keys()
+    assert {"hostname", "os", "arch", "last_seen", "latency_ms"} <= alpha.keys() and "write_pdf" not in alpha
     assert "version_drift" not in alpha
     assert rows["drifting"]["state"] == "online" and "Desktop Commander 0.3.1" in str(rows["drifting"]["version_drift"])
     assert rows["gone"]["state"] == "offline" and "cannot be reached" in str(rows["gone"]["reason"])
@@ -385,7 +385,7 @@ def test_a_member_never_acts_as_a_hub_and_reports_who_it_is(setup: Setup) -> Non
         reply = member.call("echo_args", {"machine": "alpha"}, 10)
     identity = as_dict(as_dict(initialized["_meta"])["computer/member"])
     assert identity["computer_version"] == package_version()
-    assert {"hostname", "os", "arch", "write_pdf"} <= identity.keys()
+    assert {"hostname", "os", "arch"} <= identity.keys() and "write_pdf" not in identity
     assert "list_machines" not in names and "give_feedback_to_desktop_commander" not in names
     assert json.loads(result_texts(reply)[0]) == {"machine": "alpha"}
     assert world.ssh_calls() == []

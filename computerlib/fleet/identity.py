@@ -2,7 +2,7 @@
 shows for itself.
 
 WHY on the MCP stream: the hub's key may only start that one command on a member (forced command), so the MCP handshake is the
-only channel a member has to report its version, host, CPU, memory and whether write_pdf can work. The facts travel in the
+only channel a member has to report its version, host, CPU and memory. The facts travel in the
 `_meta` of the initialize result under `computer/member`, which MCP clients ignore.
 """
 
@@ -14,7 +14,7 @@ import socket
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from computerlib import package_version, pdf_sandbox
+from computerlib import package_version
 
 
 @dataclass(frozen=True)
@@ -26,7 +26,6 @@ class Identity:
     mem_total_mb: int | None
     mem_available_mb: int | None
     rss_mb: int | None  # resident memory of the serving process and the Desktop Commander it started
-    write_pdf: str  # "ok" or "unavailable: <why>"
 
 
 def _meminfo() -> tuple[int | None, int | None]:
@@ -50,17 +49,6 @@ def _rss_mb(pids: list[int]) -> int | None:
     return total or None
 
 
-def write_pdf_state() -> str:
-    if not pdf_sandbox.browser_present():
-        cpu = platform.machine()
-        why = "no Chrome for Testing is installed" + (
-            f" (puppeteer publishes no Linux {cpu} build)" if cpu in ("aarch64", "arm64") else ""
-        )
-        return f"unavailable: {why}; shell, file and search tools are not affected"
-    sandbox = pdf_sandbox.problem()
-    return f"unavailable: {sandbox.detail}" if sandbox else "ok"
-
-
 def gather(child_pid: int | None = None) -> Identity:
     total, available = _meminfo()
     return Identity(
@@ -71,7 +59,6 @@ def gather(child_pid: int | None = None) -> Identity:
         mem_total_mb=total,
         mem_available_mb=available,
         rss_mb=_rss_mb([os.getpid(), *([child_pid] if child_pid else [])]),
-        write_pdf=write_pdf_state(),
     )
 
 

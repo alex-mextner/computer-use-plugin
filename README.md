@@ -6,7 +6,7 @@ Two targets, each set up by ONE command:
 
 | Target | One command | Needs on this PC / account |
 |---|---|---|
-| **Claude Desktop** | `computer claude install` | Linux; the Claude Desktop app; Node.js 18+ and npm. For PDF output (write_pdf) on Ubuntu 23.10+: an AppArmor profile for Desktop Commander's Chrome (see [PDF output on Ubuntu 23.10+](#pdf-output-on-ubuntu-2310-apparmor)) |
+| **Claude Desktop** | `computer claude install` | Linux; the Claude Desktop app; Node.js 18+ and npm |
 | **ChatGPT** | `computer chatgpt install --domain example.com` (one per machine: `<machine>-mcp.example.com`) | Linux (x86_64 or aarch64) with systemd `--user` (and `loginctl`); Node.js 18+ and npm; a Cloudflare account with your domain (zone) on it; a ChatGPT plan that lets you add custom MCP servers with write tools (see below). `cloudflared` and `mcp-auth-proxy` are downloaded automatically, pinned and sha256-verified. macOS is not supported (no systemd) |
 
 Both run the same pinned [Desktop Commander](https://github.com/wonderwhy-er/DesktopCommanderMCP) from the shared core
@@ -75,56 +75,16 @@ login in front of Desktop Commander, and a small shim that adds what ChatGPT's c
 
 - `--local-only` (`computer mcp serve --local-only`) is what a fleet member runs (the hub's ssh key is only allowed to start this): it never acts
   as a hub even when a `fleet.toml` is present, and it adds the machine's identity (`computer` version, host name, OS and CPU,
-  memory, whether `write_pdf` can work) to the `initialize` answer under `_meta["computer/member"]`, which MCP clients ignore.
+  memory) to the `initialize` answer under `_meta["computer/member"]`, which MCP clients ignore.
   With members in `fleet.toml`, plain `computer mcp serve` (and `--terminal-only`) is a fleet hub: see "One connector, many
   machines". Without members nothing differs from before.
 
-### PDF output on Ubuntu 23.10+ (AppArmor)
+### Browser download for PDF output
 
-Desktop Commander's `write_pdf`, available in the default MCP and Claude profiles, renders with Chrome. It first uses the Chrome for Testing build in its own cache
-(`~/.claude-server-commander/puppeteer-cache/chrome/<build>/chrome-linux64/chrome`), then a packaged browser at
-`/usr/bin/google-chrome`, `/usr/bin/google-chrome-stable`, `/usr/bin/chromium`, `/usr/bin/chromium-browser` or
-`/snap/bin/chromium`, and with neither it downloads Chrome for Testing into that cache. Ubuntu 23.10+ sets
-`kernel.apparmor_restrict_unprivileged_userns=1`, and a program no AppArmor profile allows `userns,` for cannot start Chrome's
-sandbox: write_pdf then fails with `No usable sandbox!`. Packaged browsers bring their own profile (or a setuid sandbox, or snap
-confinement); the downloaded build has none. The shell and file tools are not affected.
-
-`computer mcp install` (and so `computer claude install` and `computer chatgpt install`) prints a `warning:` when the restriction
-is on and no profile in `/etc/apparmor.d` covers the Chrome write_pdf will launch; `computer claude status` shows a `[warn] pdf:`
-line. This shared installer warning concerns PDF output in generic MCP or Claude; terminal-only ChatGPT does not need the
-AppArmor change and its doctor omits that check. When several profiles match that Chrome, the most specific one
-decides, as in the kernel: the one that matches more of the path before its first `*` (an exact path matches all of it), and a
-tie applies none. A profile on disk counts only once the kernel lists a profile of that name as loaded, in
-`/sys/kernel/security/apparmor/profiles` (readable by root) or `/sys/kernel/security/apparmor/policy/profiles` (readable by any
-user); when neither can be read or the kernel does not list it, the warning says the coverage is unverified and names the
-`apparmor_parser -r` command that loads it. A profile edited after it was loaded is judged by its file, so reload it after an
-edit. Neither changes their exit code, and nothing here changes system settings: both fixes need root, following
-[Chromium's guide](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md).
-
-1. Recommended: an AppArmor profile for the downloaded build only. Save this as `/etc/apparmor.d/desktop-commander-chrome` and
-   load it with `sudo apparmor_parser -r /etc/apparmor.d/desktop-commander-chrome` (the `*` keeps it valid when Desktop Commander
-   updates its build). Any program at that path, which your user can write, may create user namespaces; that is still much
-   narrower than option 2.
-
-   ```
-   abi <abi/4.0>,
-   include <tunables/global>
-
-   profile desktop-commander-chrome @{HOME}/.claude-server-commander/puppeteer-cache/chrome/*/chrome-linux64/chrome flags=(unconfined) {
-     userns,
-
-     # Site-specific additions and overrides. See local/README for details.
-     include if exists <local/desktop-commander-chrome>
-   }
-   ```
-
-2. Lift the restriction for every program: `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (add
-   `kernel.apparmor_restrict_unprivileged_userns=0` to a file in `/etc/sysctl.d/` to keep it after a reboot). This switches off a
-   system-wide hardening, so prefer option 1.
-
-Installing a packaged Google Chrome or Chromium does not help while the cache holds a build: Desktop Commander prefers the cache.
-
-`computer mcp install` downloads that build itself (puppeteer's postinstall, run with node directly). The download gets npm's
+Desktop Commander's `write_pdf` (default MCP and Claude profiles) renders with Chrome. `computer` neither requires it nor checks that
+it can work: no AppArmor, sandbox or Chrome availability check runs, and no command reports `write_pdf` as a gap. `computer mcp
+install` still downloads puppeteer's Chrome for Testing (puppeteer's postinstall, run with node directly) and only warns when that
+fails. The download gets npm's
 `node-options` setting as `NODE_OPTIONS`, as it would under npm: when an npmrc sets it (for example `node-options=--use-system-ca`
 behind a TLS-intercepting proxy), it replaces your own `NODE_OPTIONS` for the download instead of being appended, because two
 option sets can conflict (`--use-openssl-ca` with `--use-bundled-ca`) and node then does not start. With no npm setting, your
@@ -279,7 +239,7 @@ optional argument, `machine` (an enum of `local` and the members, default `local
 with `machine=alpha` runs on alpha: the hub strips `machine` and sends the call over a persistent `ssh` stdio session to
 `computer mcp serve --local-only` there; the answer comes back under the caller's own request id. `list_machines` answers for
 every machine with `name`, `state` (`online`, `starting`, `offline`, `pending-auth`, `unreachable` or `disabled`), the `reason` when it is not
-online, `last_seen`, `hostname`, `os`, `arch`, the versions, free memory, the memory a session of it uses and whether `write_pdf` works there. A `machine` that is
+online, `last_seen`, `hostname`, `os`, `arch`, the versions, free memory and the memory a session of it uses. A `machine` that is
 not in the list is refused with the list of valid names. The answers of `start_process` and `list_sessions` end with a text item
 `[machine: <name>]`, so a PID read later is known to belong to that machine.
 
@@ -319,9 +279,9 @@ else exit 2). `fleet install` uses your own ssh access to the member (your usual
    member needs `git` and `curl` or `wget`; a missing one is reported before anything changes.
 
 A member that already has the hub's release, Desktop Commander and the key changes nothing and says so. On a small board (under
-2 GB of RAM) `fleet install` also suggests `idle_seconds = 90`. Members on aarch64 have no Chrome for Testing from puppeteer, so
-`write_pdf` is reported unavailable there (`fleet status` and `list_machines` say so); the shell, file and search tools do not
-need it. `fleet remove <name>` drops the member; `--revoke --yes` also deletes the hub key's line from its `authorized_keys`
+2 GB of RAM) `fleet install` also suggests `idle_seconds = 90`.
+Desktop Commander's `write_pdf` is not something `computer` reports or requires (no fleet column, no `list_machines` field, no
+warning); the terminal-only ChatGPT profile does not offer it. `fleet remove <name>` drops the member; `--revoke --yes` also deletes the hub key's line from its `authorized_keys`
 (through the same safe write; when the key was not there it says so and writes nothing; when it cannot be revoked the member is
 still removed from `fleet.toml` and the command exits 7 saying the key is STILL authorised).
 `fleet list` shows `fleet.toml` and the last known state without touching the network; `fleet doctor` names the fix for every

@@ -308,8 +308,8 @@ def probes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return seen
 
 
-def _identity(write_pdf: str = "ok") -> Identity:
-    return Identity("1.0", "hubhost", "Linux 6", "x86_64", 1000, 500, 40, write_pdf)
+def _identity() -> Identity:
+    return Identity("1.0", "hubhost", "Linux 6", "x86_64", 1000, 500, 40)
 
 
 def test_a_burst_of_list_machines_starts_one_probe_per_member_and_the_next_calls_reuse_it(
@@ -331,16 +331,16 @@ def test_a_burst_of_list_machines_starts_one_probe_per_member_and_the_next_calls
     _dispatch(hub, _call(50, "list_machines"), again)
     again.wait()
     assert sorted(probes) == ["alpha", "beta"], "a status younger than the cache age was probed again"
-    assert len(gathered) == 1, "the local identity (it parses AppArmor) was gathered again"
+    assert len(gathered) == 1, "the local identity was gathered again"
 
 
 def test_the_local_row_carries_everything_the_tool_promises(hub: Hub, probes: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(hub_module, "gather", lambda: _identity("unavailable: no Chrome for Testing is installed"))
+    monkeypatch.setattr(hub_module, "gather", _identity)
     write_fleet({"alpha": "alpha"})
     replies = Replies()
     _dispatch(hub, _call(1, "list_machines"), replies)
     local = as_dict(cast("list[object]", json.loads(replies.text())["machines"])[0])
-    assert local["write_pdf"] == "unavailable: no Chrome for Testing is installed"
+    assert "write_pdf" not in local
     assert local["session_memory_mb"] == 40 and local["memory_available_mb"] == 500
     assert probes == ["alpha"]
 
