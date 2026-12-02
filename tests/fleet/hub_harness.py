@@ -144,6 +144,8 @@ class ScriptedSession:
         self.starting.set()
         if self.factory.start_gate is not None:
             assert self.factory.start_gate.wait(30), "the test never released the session start"
+        if self.factory.start_errors:
+            raise self.factory.start_errors.pop(0)
         if self.factory.start_error is not None:
             raise self.factory.start_error
         if self.factory.handshake_seconds > timeout:  # a member that cold-starts slower than the hub waits: no answer in time
@@ -223,6 +225,7 @@ class SessionFactory:
         )
         self.close_gate: threading.Event | None = None
         self.start_error: MemberError | None = None
+        self.start_errors: list[MemberError] = []  # failures the next starts raise, one each, in order; then starts succeed
         self.fail_calls_with: Exception | None = None
         self.after_id: threading.Event | None = None
         self.notify_gate: threading.Event | None = None

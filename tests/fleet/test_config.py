@@ -151,3 +151,27 @@ def test_a_member_the_validator_refuses_is_reported_as_a_file_error_naming_the_m
     with pytest.raises(ConfigError) as refused:
         config.parse('[members.bad]\nssh = "-oProxyCommand=evil"\n')
     assert "member bad" in refused.value.what and "fleet.toml" in refused.value.fix
+
+
+def test_connect_retry_seconds_defaults_to_a_minute_and_zero_turns_retries_off() -> None:
+    assert config.parse("").connect_retry_seconds == config.DEFAULT_CONNECT_RETRY_SECONDS == 60.0
+    assert config.parse("[settings]\nconnect_retry_seconds = 0\n").connect_retry_seconds == 0.0
+    assert config.parse("[settings]\nconnect_retry_seconds = 10\n").connect_retry_seconds == 10.0
+    assert config.parse("[settings]\nconnect_retry_seconds = 80\n").connect_retry_seconds == 80.0
+
+
+@pytest.mark.parametrize("value", ["-1", "inf", "nan", "0.5", "9.9", "80.5", "86401", "true", '"60"'])
+def test_connect_retry_seconds_that_is_not_off_or_a_workable_bounded_number_of_seconds_is_refused(value: str) -> None:
+    # Under 10 s no retry could begin (the setting would be 0 in all but name); over 80 s a start would outlive the connector's
+    # ~100 s request and run the command for a caller that was already told it failed.
+    with pytest.raises(
+        ConfigError, match=r"connect_retry_seconds must be a number of seconds 0 \(off\) or 10 or more and at most 80"
+    ):
+        config.parse(f"[settings]\nconnect_retry_seconds = {value}\n")
+
+
+def test_connect_retry_seconds_survives_a_save_and_is_written_only_when_set() -> None:
+    fleet = config.parse("[settings]\nconnect_retry_seconds = 15\n")
+    assert config.parse(config.render(fleet)).connect_retry_seconds == 15.0
+    # A hub of 0.6.1 refuses a setting it does not know, so a file nobody set it in must stay readable by it.
+    assert "connect_retry_seconds" not in config.render(config.parse(""))

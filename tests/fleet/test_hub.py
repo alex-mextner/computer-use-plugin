@@ -138,7 +138,8 @@ def _unanswered(hub: RunningHub, request_id: str) -> bool:
 def test_an_unreachable_member_answers_with_an_error_and_never_blocks_the_others(setup: Setup) -> None:
     world, tmp_path, monkeypatch = setup
     members = [world.add_member("alpha"), world.add_member("hung", mode="hang"), world.add_member("gone", mode="down")]
-    with start_hub(world, tmp_path, monkeypatch, members, settings="connect_timeout = 6") as hub:
+    # Retries are off: this is the answer of one attempt (tests/fleet/test_retry.py has the retried ones).
+    with start_hub(world, tmp_path, monkeypatch, members, settings="connect_timeout = 6\nconnect_retry_seconds = 0") as hub:
         call: dict[str, object] = {"name": "whoami", "arguments": {"machine": "hung"}}
         hub.session.send({"jsonrpc": "2.0", "id": "slow", "method": "tools/call", "params": call})
         assert "marker=marker-alpha" in hub.text("whoami", machine="alpha")

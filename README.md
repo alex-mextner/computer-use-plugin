@@ -278,9 +278,11 @@ problem (key mode, unpinned host key, a member that is pending-auth, version dri
 [settings]
 call_timeout = 600       # seconds a call to a member may run before it fails (default 600)
 connect_timeout = 20     # seconds a new session's MCP handshake (ssh login + Desktop Commander start) may take, for a call and for the list_machines probe alike (default 20; a cold start of a small board can take 20 s or more)
+connect_retry_seconds = 60  # how long a call keeps retrying a machine that is not reachable yet (refused, timed out, no route, still booting) before it reports it down; 0 never retries (default 60)
 idle_seconds = 900       # close a member's session after this long without a call; 0 never (default 900)
 max_output = 1000000     # characters of text one call may return; 0 no limit (default 1000000)
                          # call_timeout and connect_timeout must be above 0 and at most 86400; idle_seconds and max_output may not be negative
+                         # connect_retry_seconds must be 0 (no retries) or from 10 to 80
 
 [members.bananapi-m4]
 ssh = "bananapi-m4"      # host, address or ~/.ssh/config alias
@@ -319,6 +321,28 @@ ends it at once (nothing is answered, the slot is free again). Editing a member'
 replaces its session within a second (processes started in the old one are gone); editing only `note`, `idle_seconds` or
 `max_output` keeps it. A call that names a machine other than `local` while `fleet.toml` has no members (the last one was just
 removed, or the file could not be read at start) is refused naming the machine, never run on the hub.
+
+**A machine that is not up yet.** A machine that has just rebooted often refuses ssh for a while (sshd up before its network, a
+board still booting), and a call that gives up at the first refusal makes the model report it down. So a CALL that cannot start its
+machine's session because the machine is not reachable yet (connection refused, timed out, no route, name not resolved, connection
+dropped during login, or any other ssh exit 255 that does not name a cause that needs you) tries again with short pauses (1, 2, 4,
+then 8 s) for `connect_retry_seconds` (default 60; 0 turns retries off, otherwise 10 to 80: the connector cuts a request at about
+100 s) counted from when the call reached the hub, and then answers with the last cause and how many attempts it took. A retry is
+only begun when its pause and the 6 s an attempt needs (ssh itself waits up to 5 s for a connection) still fit in the budget, and
+every attempt gets the whole `connect_timeout` unless that would run past 80 s after the call arrived. Each retry is one journal
+line, `fleet: machine=<name> retry=<attempt>
+in_s=<pause> state=<state> reason="<cause>"`, then `retry=ok attempts=<n> s=<seconds>` when it worked or `retry=gave-up
+attempts=<n> ...` when it did not. Nothing the model asked for has been sent while a session is being started, so a retry never
+runs a command twice. What needs you is never retried and answers at once as before: the hub's key refused (`pending-auth`), a host
+key that changed or is not pinned, a `computer` that is missing, too old or not executable, an ssh that cannot negotiate or is
+misconfigured. A machine whose ssh answers but whose Desktop Commander does not answer the handshake within `connect_timeout` is
+not retried either (a retry would only kill and repeat the cold start: raise `connect_timeout`). Editing or disabling the machine
+in `fleet.toml` ends the retries before the next attempt (the old target is never dialled again). While a call retries,
+`list_machines` shows the machine as `starting` (the reason names the last failure and the retry budget), never `unreachable`.
+Calls that queued behind a start that failed take its failure as their answer and start nothing, so a machine that stays down
+never holds its callers for a start each. A probe (`list_machines` for a machine nothing is calling, `fleet status`, `fleet
+doctor`) stays a single attempt limited by `connect_timeout`. `fleet add` and the other commands that rewrite `fleet.toml` write
+`connect_retry_seconds` only when it is not the default, so a hub of an older version can still read the file.
 
 **Version drift.** Every machine runs the pinned Desktop Commander of the hub's release, so every tool set is the hub's. The
 hub's `tools/list` never asks a member; on every connect it compares the member's `computer` and Desktop Commander versions with

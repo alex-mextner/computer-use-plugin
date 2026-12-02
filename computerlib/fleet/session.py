@@ -10,7 +10,8 @@ MAX_LINE_BYTES ends the session instead of growing the hub's memory; the member'
 bounded pieces), and only what it said before the handshake ended is classified as an ssh/shell failure (afterwards it is mostly
 Desktop Commander's own log). A caller may `abandon` a request: its waiter raises RequestCancelled and a late answer is dropped.
 Nothing here retries a request that may have reached the member: a call whose answer is lost fails, and the caller
-decides (a command may already have run).
+decides (a command may already have run). Only STARTING a session is retried (`start_with_retry`), and only for failures marked
+`retryable` (refused, timed out, no route, connection dropped, ssh exit 255): nothing was sent to the member yet.
 """
 
 from __future__ import annotations
@@ -44,12 +45,16 @@ IDENTITY_KEY = "computer/member"
 
 
 class MemberError(Exception):
-    """A member that cannot serve right now, with the state `list_machines` shows and a reason that names the cause."""
+    """A member that cannot serve right now, with the state `list_machines` shows and a reason that names the cause.
+    `retryable`: time may cure it (the machine is booting, its network is not up yet), so starting a session is tried again;
+    every other failure needs the owner."""
 
-    def __init__(self, state: str, reason: str) -> None:
+    def __init__(self, state: str, reason: str, retryable: bool = False) -> None:
         super().__init__(reason)
         self.state = state
         self.reason = reason
+        self.retryable = retryable
+        self.attempts = 1  # how many starts ran before this was raised (start_with_retry)
 
 
 class CallTimeout(Exception):
@@ -91,7 +96,7 @@ def _key_refused(name: str, text: str) -> MemberError:
 
 
 def _no_route(name: str, text: str) -> MemberError:
-    return MemberError(OFFLINE, f"{name} cannot be reached over the network ({text})")
+    return MemberError(OFFLINE, f"{name} cannot be reached over the network ({text})", retryable=True)
 
 
 def _too_old(name: str, _text: str) -> MemberError:
@@ -108,7 +113,19 @@ def _computer_missing(name: str, text: str) -> MemberError:
 
 
 def _refused(name: str, text: str) -> MemberError:
-    return MemberError(UNREACHABLE, f"{name} refuses ssh connections ({text}): sshd is not running or the port is blocked")
+    return MemberError(
+        UNREACHABLE,
+        f"{name} refuses ssh connections ({text}): sshd is not running or the port is blocked",
+        retryable=True,
+    )
+
+
+def _dropped(name: str, text: str) -> MemberError:
+    return MemberError(UNREACHABLE, f"{name} dropped the ssh connection while it was logging in ({text})", retryable=True)
+
+
+def _ssh_unusable(name: str, text: str) -> MemberError:
+    return MemberError(UNREACHABLE, f"ssh cannot be used to reach {name} ({text}): this needs a change here, not time")
 
 
 def _not_executable(name: str, text: str) -> MemberError:
@@ -134,9 +151,17 @@ _RULES: tuple[tuple[tuple[str, ...], Callable[[str, str], MemberError]], ...] = 
         ),
         _no_route,
     ),
+    (
+        (
+            "unable to negotiate", "bad configuration option", "bad owner or permissions", "no such identity",
+            "is not a public key file", "invalid format",
+        ),
+        _ssh_unusable,
+    ),
     (("unrecognized arguments", "invalid choice"), _too_old),
     (("command not found", "no such file", ": not found"), _computer_missing),
     (("connection refused",), _refused),
+    (("connection closed by", "connection reset", "kex_exchange_identification", "broken pipe"), _dropped),
 )  # fmt: skip
 
 
@@ -151,7 +176,7 @@ def classify_failure(name: str, stderr: str, returncode: int | None) -> MemberEr
     if returncode == 127:
         return _computer_missing(name, text)
     detail = text or (f"ssh exited with status {returncode}" if returncode is not None else "the connection closed")
-    return MemberError(UNREACHABLE, f"the session to {name} failed: {detail}")
+    return MemberError(UNREACHABLE, f"the session to {name} failed: {detail}", retryable=returncode == 255)
 
 
 @dataclass
@@ -337,7 +362,7 @@ class MemberSession:
         code = proc.poll() if proc is not None else None
         text = " ".join(self._hello_stderr)
         if not text.strip():
-            return MemberError(UNREACHABLE, f"the session to {self.name} failed: {fallback}")
+            return MemberError(UNREACHABLE, f"the session to {self.name} failed: {fallback}", retryable=code == 255)
         return classify_failure(self.name, text, code)
 
     def _fail(self, failure: MemberError) -> None:
@@ -426,3 +451,82 @@ class MemberSession:
             self._send(message)
         except MemberError:
             pass
+
+
+# Pauses between attempts to start a session, in seconds; the last one repeats. Short, so a machine that comes up mid-wait is
+# reached within seconds; module-level so a test can shrink them.
+RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
+_RETRY_SLICE = 0.25  # a pause is taken in slices so a cancel or a closing hub ends it at once
+# A retry is only begun when at least this much of the budget is left for it, and the last attempt gets no more than is left:
+# ssh itself waits up to 5 s for a connection (ssh.session_argv), so a shorter attempt could report a timeout the machine would
+# not have given.
+_MIN_ATTEMPT = 6.0
+
+
+@dataclass(frozen=True)
+class Started:
+    session: MemberSession
+    result: dict[str, object]
+    attempts: int
+    seconds: float  # how long the successful attempt took, without the pauses and failures before it
+
+
+def start_with_retry(
+    make: Callable[[], MemberSession],
+    hub_version: str,
+    timeout: float,
+    budget: float,
+    limit: float,
+    on_retry: Callable[[int, float, MemberError], None] = lambda attempt, wait, error: None,
+    cancelled: Callable[[], bool] = lambda: False,
+) -> Started:
+    """Start a session made by `make`, trying again while the member fails in a way that time can cure (`MemberError.retryable`:
+    still booting, network not up yet). A retry is begun only while `budget` seconds from now leave room for its pause and an
+    attempt; no attempt runs past `limit` seconds from now (the connector gives up on its request then), so a retry gets the whole
+    `timeout` (a cold start may need it) unless `limit` cuts it. Only a start is retried, never a request: nothing a user asked
+    for has been sent yet, so trying again cannot run anything twice. A permanent failure (key refused, host key, `computer`
+    missing) and the last failure when the budget is used up are raised as they are, `attempts` saying how many starts ran.
+    `on_retry(next_attempt, pause_seconds, error)` is told before each pause; RequestCancelled when `cancelled()` turns true."""
+    now = time.monotonic()
+    deadline, hard = now + budget, now + limit
+    floor = min(timeout, _MIN_ATTEMPT)  # what an attempt needs to say anything: a shorter one only reports its own cut-off
+    attempt = 1
+    failure: MemberError | None = None
+    while True:
+        session = make()  # may itself take seconds (the hub resolves the ssh target here), so the timeout is taken after it
+        began = time.monotonic()
+        attempt_timeout = min(timeout, hard - began)
+        if attempt_timeout < floor:
+            session.close()
+            if failure is not None:
+                raise failure  # `make` took the time this attempt needed
+            raise MemberError(
+                UNREACHABLE,
+                f"the session to {session.name} was not started: this call waited so long for it that the connector (which gives "
+                "up on a request after about 100 s) is no longer waiting; retry the call",
+            )
+        try:
+            result = session.start(hub_version, attempt_timeout)
+            return Started(session, result, attempt, time.monotonic() - began)
+        except MemberError as error:
+            error.attempts = attempt
+            failure = error
+            pause = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS)) - 1]
+            if not error.retryable or min(deadline, hard) - time.monotonic() < pause + floor:
+                raise
+            on_retry(attempt + 1, pause, error)
+        except Exception:
+            session.close()  # whatever else went wrong: the ssh process of this attempt is not left behind
+            raise
+        _pause(pause, cancelled)
+        attempt += 1
+
+
+def _pause(seconds: float, cancelled: Callable[[], bool]) -> None:
+    end = time.monotonic() + seconds
+    while (left := end - time.monotonic()) > 0:
+        if cancelled():
+            raise RequestCancelled
+        time.sleep(min(_RETRY_SLICE, left))
+    if cancelled():
+        raise RequestCancelled

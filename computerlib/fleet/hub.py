@@ -31,6 +31,10 @@ member whose probe still runs is `starting` while a handshake may still be going
 outlived one. Its outcome is filed for the next call, and that probe is waited for again, never doubled. A member whose call is
 starting its session is `starting` too and is not probed meanwhile (a call that arrives while a probe runs does start its own
 handshake). A status younger than fleet_status.CACHE_MAX_AGE is reused; `list_machines` never counts as a use of a session.
+A CALL that cannot start its member's session because the member is not reachable yet (session.start_with_retry: refused,
+timed out, no route, ssh exit 255; never a refused key or host key) retries with short pauses for `connect_retry_seconds` counted
+from the call's arrival, each retry a `fleet: machine=... retry=N` line; meanwhile the member is `starting` in `list_machines`
+(its reason names the last failure), never `unreachable`. A probe (`list_machines`, `fleet status`) is always one attempt.
 """
 
 from __future__ import annotations
@@ -62,6 +66,7 @@ from computerlib.fleet.session import (
     MemberError,
     MemberSession,
     RequestCancelled,
+    start_with_retry,
 )
 from computerlib.fleet.ssh import session_argv
 from computerlib.jsonvalue import as_dict, is_object
@@ -146,6 +151,18 @@ class _Open:
     session: MemberSession
 
 
+@dataclass(frozen=True)
+class _FailedStart:
+    """The last start of a member that failed, as plain fields: an exception kept here would keep its traceback (and every frame's
+    arguments, and the failure before it) alive for as long as the member stays down."""
+
+    at: float  # monotonic
+    member: Member  # the description of the member it was tried with
+    state: str
+    reason: str
+    retryable: bool
+
+
 @dataclass
 class _Probe:
     """The worker that answers `list_machines` for one member: a later round waits for it while it runs instead of starting
@@ -183,6 +200,10 @@ class Hub:
         self._warned: set[str] = set()
         self._handshakes: dict[str, list[float]] = {}  # per member, when each handshake of a call in flight began (monotonic)
         self._probes: dict[str, _Probe] = {}  # the list_machines workers; read and written only under _machines_lock
+        self._retrying: dict[str, str] = {}  # per member, the failure a call is retrying after; guarded by _state_lock
+        # per member, the last start that failed (when, for which description of the member, with what): a call that queued behind
+        # it takes that failure as its own. Read and written only under the member's lock.
+        self._failed_starts: dict[str, _FailedStart] = {}
 
     # ---- configuration --------------------------------------------------------------------------------------------------
 
@@ -577,6 +598,7 @@ class Hub:
         reaper looks at the use count under the same lock, so it cannot close what this hands out. The caller ends the use.
         `member` is the caller's snapshot: when fleet.toml has moved on since, the call is refused rather than closing the session
         started for the new description. RequestCancelled when `cancelled()` turns true before a start would begin."""
+        arrived = time.monotonic()
         with self._state_lock:
             lock = self._locks.setdefault(member.name, threading.Lock())
         if cancelled():
@@ -602,26 +624,71 @@ class Hub:
                     stale.close()
                 if not member.enabled:
                     raise MemberError(DISABLED, member.note or "disabled in fleet.toml (enabled = false)")
-                return self._open_session(member)
+                return self._open_session(member, cancelled, arrived)
 
-    def _open_session(self, member: Member) -> MemberSession:
-        """Start, register and hand out a new session of `member`; the caller holds the member's lock and counts the handshake."""
-        session = MemberSession(member.name, session_argv(member))
-        began = time.monotonic()
+    def _open_session(self, member: Member, cancelled: Callable[[], bool], arrived: float) -> MemberSession:
+        """Start, register and hand out a new session of `member`; the caller holds the member's lock and counts the handshake.
+        A member that is not reachable yet (booting, its network not up) is retried for `connect_retry_seconds` counted from
+        `arrived`, when the call reached the hub. A call that queued behind a start that then failed gets that failure as its
+        answer and starts nothing: a member that stays down never holds its callers for a start (and a budget) each, one after
+        another, nor runs a command for a caller the connector has long given up on."""
+        failed = self._failed_starts.get(member.name)
+        if failed is not None and arrived <= failed.at and _same_route(member, failed.member):
+            raise MemberError(failed.state, failed.reason, failed.retryable)
+        config = self.config()
+        waited_so_far = time.monotonic() - arrived
+        budget = max(0.0, config.connect_retry_seconds - waited_so_far)
+        limit = max(0.0, fleet_config.MAX_CONNECT_RETRY_SECONDS - waited_so_far)
+
+        announced = 0  # the last attempt number a retry was announced for
+
+        def retrying(attempt: int, pause: float, error: MemberError) -> None:
+            nonlocal announced
+            announced = attempt
+            with self._state_lock:
+                self._retrying[member.name] = error.reason
+            reason = json.dumps(error.reason)
+            _write_stderr(f"fleet: machine={member.name} retry={attempt} in_s={pause:g} state={error.state} reason={reason}")
+
+        def make() -> MemberSession:
+            # fleet.toml may change during the pauses: a target the owner has since replaced or disabled is never dialled again.
+            if not _same_route(self.config().member(member.name), member):
+                raise _changed_while_starting(member.name)
+            return MemberSession(member.name, session_argv(member))
+
         try:
-            result = session.start(package_version(), self.config().connect_timeout)
+            started = start_with_retry(
+                make,
+                package_version(),
+                config.connect_timeout,
+                budget,
+                limit,
+                retrying,
+                lambda: cancelled() or self._closing.is_set(),
+            )
         except MemberError as error:
-            self._remember(fleet_status.failed(member.name, error, time.time(), self._status.get(member.name)))
-            raise
-        except Exception:
-            session.close()  # whatever else went wrong (an unusable timeout): the ssh process is not left behind
-            raise
+            ran = max(error.attempts, announced - 1)  # starts that really ran: a retry may be announced and then not begun
+            if announced or ran > 1:
+                waited = time.monotonic() - arrived
+                _write_stderr(f"fleet: machine={member.name} retry=gave-up attempts={ran} state={error.state} s={waited:.0f}")
+                if error.retryable and ran > 1:
+                    reason = f"{error.reason} (still failing after {ran} attempts over {waited:.0f} s)"
+                    error = MemberError(error.state, reason, error.retryable)
+            self._failed_starts[member.name] = _FailedStart(time.monotonic(), member, error.state, error.reason, error.retryable)
+            if _same_route(self.config().member(member.name), member):
+                self._remember(fleet_status.failed(member.name, error, time.time(), self._status.get(member.name)))
+            raise error from None
+        finally:
+            with self._state_lock:
+                self._retrying.pop(member.name, None)
+        self._failed_starts.pop(member.name, None)
+        session, result = started.session, started.result
+        if started.attempts > 1:
+            _write_stderr(f"fleet: machine={member.name} retry=ok attempts={started.attempts} s={time.monotonic() - arrived:.0f}")
         if not _same_route(self.config().member(member.name), member):
             session.close()  # fleet.toml changed while it started: this session is of a member that no longer exists
-            raise MemberError(
-                UNREACHABLE, f"{member.name} was removed or changed in fleet.toml while its session started; retry the call"
-            )
-        status = fleet_status.status_of_result(member.name, result, round((time.monotonic() - began) * 1000), time.time())
+            raise _changed_while_starting(member.name)
+        status = fleet_status.status_of_result(member.name, result, round(started.seconds * 1000), time.time())
         self._remember(status)
         if status.drift:
             self._warn_once(f"{member.name} differs from the hub: {'; '.join(status.drift)}")
@@ -803,7 +870,9 @@ class Hub:
         if age is not None:
             # A call is starting this member's session: a probe would start a second Desktop Commander, and whatever status was
             # cached is about to be replaced. Never filed: it is no outcome.
-            return fleet_status.starting(member.name, _starting_reason(config, age), now, previous)
+            with self._state_lock:
+                failure = self._retrying.get(member.name)
+            return fleet_status.starting(member.name, _starting_reason(config, age, failure), now, previous)
         if previous is not None and self._reusable(previous, session, now):
             return previous  # what `fleet status` also trusts: a probe starts a Desktop Commander on the member
         return None
@@ -937,7 +1006,17 @@ def _unknown_machine(machine: object, names: list[str]) -> str:
     return f"unknown machine {machine!r}: valid machines are {', '.join(names)}. Use list_machines to see which are online."
 
 
-def _starting_reason(config: FleetConfig, seconds: float) -> str:
+def _changed_while_starting(name: str) -> MemberError:
+    return MemberError(UNREACHABLE, f"{name} was removed or changed in fleet.toml while its session started; retry the call")
+
+
+def _starting_reason(config: FleetConfig, seconds: float, retrying_after: str | None = None) -> str:
+    """Why a member is `starting`: its handshake is running, or a call keeps retrying it after `retrying_after` (a failure)."""
+    if retrying_after is not None:
+        return (
+            f"the machine did not answer yet ({retrying_after}) and a call keeps retrying for up to "
+            f"{config.connect_retry_seconds:g} s ({seconds:.0f} s so far): it is starting, not unreachable; ask again shortly"
+        )
     return (
         f"the handshake has not ended yet ({seconds:.0f} s so far, connect_timeout {config.connect_timeout:g} s): the machine is "
         "starting, not unreachable; ask again shortly"
