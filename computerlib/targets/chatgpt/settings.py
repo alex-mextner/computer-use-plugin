@@ -3,7 +3,8 @@
 WHAT: `Settings` is what the user chose (mode, hostname, ports, optional path overrides); `Layout` is where everything lives.
 HOW IT IS REACHED: every command calls `load_settings()` then `Layout.of(settings)`.
 INVARIANTS: the environment (HOME, XDG_*) is read on every call, never cached, so tests can scratch it. Secrets never live here:
-the login password is in `Layout.password_file` (0600) only. The default mode is `public` and nothing in this module changes it.
+the login password is in `Layout.password_file` and the tunnel-mode runtime key in `Layout.tunnel_key_file` (both 0600) only.
+The default mode is `public` and nothing in this module changes it.
 The overrides exist so a machine that already runs the stack under other names can adopt it without moving state (CUTOVER.md).
 """
 
@@ -29,6 +30,8 @@ class Settings:
     proxy_port: int = 8766
     shim_port: int = 8767
     metrics_port: int = 20241  # cloudflared readiness endpoint (127.0.0.1:<port>/ready)
+    tunnel_id: str = ""  # tunnel mode: the OpenAI tunnel this machine serves ("tunnel_..."); never shared with another daemon
+    tunnel_health_port: int = 8794  # tunnel mode: tunnel-client's loopback health/metrics endpoint (8793 is the guardian tunnel's)
     unit_prefix: str = "computer-chatgpt"
     state_dir: str = ""
     data_dir: str = ""
@@ -63,11 +66,16 @@ class Layout:
     data_dir: Path  # mcp-auth-proxy OAuth keys and database (losing it invalidates every issued token)
     install_dir: Path  # pinned binaries and the Desktop Commander prefix
     password_file: Path  # PASSWORD=... for mcp-auth-proxy, mode 0600
+    tunnel_key_file: Path  # tunnel mode: the runtime API key (Tunnels Read+Use) for tunnel-client, mode 0600
     unit_dir: Path
 
     @property
     def bin_dir(self) -> Path:
         return self.install_dir / "bin"
+
+    @property
+    def tunnel_client_binary(self) -> Path:
+        return self.bin_dir / "tunnel-client"
 
     @property
     def desktop_commander_dir(self) -> Path:
@@ -93,6 +101,7 @@ class Layout:
             data_dir=chosen(settings.data_dir, _xdg("XDG_DATA_HOME", ".local/share") / "computer" / "chatgpt" / "oauth"),
             install_dir=chosen(settings.install_dir, _xdg("XDG_DATA_HOME", ".local/share") / "computer" / "chatgpt"),
             password_file=chosen(settings.password_file, cfg / "auth.env"),
+            tunnel_key_file=cfg / "tunnel.key",
             unit_dir=chosen(settings.unit_dir, _xdg("XDG_CONFIG_HOME", ".config") / "systemd" / "user"),
         )
 
@@ -106,7 +115,7 @@ def validate(settings: Settings) -> Settings:
         )
     if settings.scheme not in ("https", "http"):
         raise ConfigError(what=f"unknown scheme {settings.scheme!r}", why="the public URL is http or https", fix="use https")
-    for name in ("proxy_port", "shim_port", "metrics_port"):
+    for name in ("proxy_port", "shim_port", "metrics_port", "tunnel_health_port"):
         port = getattr(settings, name)
         if not 1 <= port <= 65535:
             raise ConfigError(what=f"{name} {port} is not a TCP port", why="ports are 1-65535", fix=f"set {name} in config.toml")

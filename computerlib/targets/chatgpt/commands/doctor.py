@@ -1,5 +1,8 @@
 """`computer chatgpt doctor`: diagnose the whole chain and say how to fix what is wrong. It never restarts or changes anything.
 
+Tunnel mode checks instead: the tunnel id, the pinned tunnel-client, Desktop Commander and node, the runtime key file (present, mode 600),
+unit files, the unit, lingering, and tunnel-client's own health port (ready, control plane polled); there is nothing public to probe.
+
 Checks: configuration, pinned installs (digest of every binary), password file mode, unit files up to date, units active and
 lingering, local probes (shim, proxy), the 401 challenge through the shim, the cloudflared readiness endpoint, and (unless --local)
 the same challenge through the public URL. Exit 0 when all pass, 3 otherwise. `--json` prints the list.
@@ -18,11 +21,14 @@ from dataclasses import asdict, dataclass
 from computerlib.targets.chatgpt.commands import Command
 from computerlib.targets.chatgpt.context import Context, load_context
 from computerlib.targets.chatgpt.install import LOCK_STAMP, sha256_file
-from computerlib.targets.chatgpt.lifecycle import unit_names
+from computerlib.targets.chatgpt.lifecycle import tunnel_serving, unit_names
 from computerlib.targets.chatgpt.password import read_password
-from computerlib.targets.chatgpt.pins import LOCK_SHA256, binary_pin
+from computerlib.targets.chatgpt.pins import LOCK_SHA256, binary_pin, zip_member_pin
 from computerlib.targets.chatgpt.probe import challenge_ok, local_alive, request
-from computerlib.targets.chatgpt.stack import external_url, stack, unit_launcher
+from computerlib.targets.chatgpt.processes import processes
+from computerlib.targets.chatgpt.stack import external_url, unit_launcher
+from computerlib.targets.chatgpt.tunnel import has_key, valid_tunnel_id
+from computerlib.targets.chatgpt.tunnel_health import read_state
 from computerlib.targets.chatgpt.units import render_unit, unit_name
 
 
@@ -35,7 +41,7 @@ class Check:
 
 
 def configure(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--local", action="store_true", help="skip the checks through the public URL")
+    parser.add_argument("--local", action="store_true", help="skip the checks through the public URL (public mode)")
     parser.add_argument("--json", action="store_true", help="print the checks as JSON")
 
 
@@ -49,6 +55,46 @@ def _binary(ctx: Context, name: str) -> Check:
     if sha256_file(path) != pin.sha256:
         return Check(f"{name} installed", False, f"{path} does not match the pinned {pin.version} digest", "run `computer chatgpt init`")
     return Check(f"{name} installed", True, f"{pin.version}, digest matches the pin")
+
+
+def _tunnel_client(ctx: Context) -> Check:
+    pin = zip_member_pin("tunnel-client")
+    path = ctx.layout.tunnel_client_binary
+    if pin is None:
+        return Check("tunnel-client installed", False, "no pinned build for this CPU", "install it by hand")
+    if not path.is_file():
+        return Check("tunnel-client installed", False, f"missing: {path}", "run `computer chatgpt init`")
+    if sha256_file(path) != pin.member_sha256:
+        return Check(
+            "tunnel-client installed", False, f"{path} does not match the pinned {pin.version} digest", "run `computer chatgpt init`"
+        )
+    return Check("tunnel-client installed", True, f"{pin.version}, digest matches the pin")
+
+
+def _tunnel_id(ctx: Context) -> Check:
+    ok = valid_tunnel_id(ctx.settings.tunnel_id)
+    fix = "run `computer chatgpt init --mode tunnel --tunnel-id <tunnel_...>`"
+    return Check("tunnel id configured", ok, "set" if ok else "missing or malformed", "" if ok else fix)
+
+
+def _runtime_key(ctx: Context) -> Check:
+    path = ctx.layout.tunnel_key_file
+    if not has_key(path):
+        return Check("tunnel runtime key", False, f"nothing stored in {path}", "run `computer chatgpt login --key-stdin`")
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode & 0o077:
+        return Check("tunnel runtime key", False, f"{path} is mode {mode:o}, readable by others", f"chmod 600 {path}")
+    return Check("tunnel runtime key", True, f"present in {path}, mode 600")
+
+
+def _daemon(ctx: Context) -> Check:
+    health = read_state(ctx.settings.tunnel_health_port)
+    fixes = {
+        "unavailable": f"run `computer chatgpt start`, then journalctl --user -u {unit_name(ctx.settings.unit_prefix, 'tunnel-client')}",
+        "not_ready": "Desktop Commander or the daemon is still starting, or failed: see the unit's journal",
+        "awaiting_poll": "the key needs Tunnels Read+Use and must belong to the project of the tunnel; check the tunnel id and the network",
+    }
+    return Check("tunnel-client healthy", tunnel_serving(health), f"{health.state}: {health.detail}", fixes.get(health.state, ""))
 
 
 def _desktop_commander(ctx: Context) -> Check:
@@ -80,7 +126,7 @@ def _password(ctx: Context) -> Check:
 
 def _unit_files(ctx: Context) -> Check:
     stale: list[str] = []
-    for process in stack(ctx.settings, ctx.layout, unit_launcher()):
+    for process in processes(ctx.settings, ctx.layout, unit_launcher()):
         path = ctx.layout.unit_dir / unit_name(ctx.settings.unit_prefix, process.name)
         if not path.exists() or path.read_text() != render_unit(process, ctx.settings.unit_prefix):
             stale.append(path.name)
@@ -162,7 +208,23 @@ def _edge(ctx: Context) -> list[Check]:
     ]
 
 
+def collect_tunnel(ctx: Context) -> list[Check]:
+    return [
+        _tunnel_id(ctx),
+        _tunnel_client(ctx),
+        _desktop_commander(ctx),
+        _node(),
+        _runtime_key(ctx),
+        _unit_files(ctx),
+        *_units(ctx),
+        _linger(ctx),
+        _daemon(ctx),
+    ]
+
+
 def collect(ctx: Context, local_only: bool) -> list[Check]:
+    if ctx.settings.mode == "tunnel":
+        return collect_tunnel(ctx)
     builders: list[Callable[[], list[Check]]] = [
         lambda: [_binary(ctx, "mcp-auth-proxy")],
         lambda: [_binary(ctx, "cloudflared")] if ctx.settings.tunnel_name else [],

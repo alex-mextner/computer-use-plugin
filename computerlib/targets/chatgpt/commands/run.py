@@ -8,25 +8,45 @@ from __future__ import annotations
 
 import argparse
 
-from agenttools_errors import MissingTargetError
+from agenttools_errors import MissingTargetError, UsageError
 
 from computerlib.targets.chatgpt.commands import Command
-from computerlib.targets.chatgpt.context import load_context
+from computerlib.targets.chatgpt.context import Context, load_context
 from computerlib.targets.chatgpt.install import desktop_commander_launcher
-from computerlib.targets.chatgpt.stack import module_launcher, stack
+from computerlib.targets.chatgpt.processes import processes as mode_processes
+from computerlib.targets.chatgpt.stack import module_launcher
 from computerlib.targets.chatgpt.supervise import run_foreground
+from computerlib.targets.chatgpt.tunnel import has_key, require_tunnel_id
 
 
 def configure(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--no-tunnel", action="store_true", help="do not start cloudflared even when a tunnel is configured")
+    parser.add_argument("--no-tunnel", action="store_true", help="do not start cloudflared even when a tunnel is configured (public mode)")
+
+
+def _check_tunnel_inputs(ctx: Context, no_tunnel: bool) -> None:
+    require_tunnel_id(ctx.settings.tunnel_id)
+    if no_tunnel:
+        raise UsageError(what="--no-tunnel has no meaning in tunnel mode", why="tunnel-client is the only process", fix="drop the flag")
+    if not has_key(ctx.layout.tunnel_key_file):
+        raise MissingTargetError(
+            what="the tunnel runtime key is not stored",
+            why=f"{ctx.layout.tunnel_key_file} is missing or empty",
+            fix="run `computer chatgpt login --key-stdin`",
+        )
 
 
 def run(args: argparse.Namespace) -> int:
     ctx = load_context()
-    processes = stack(ctx.settings, ctx.layout, module_launcher())
+    tunnel_mode = ctx.settings.mode == "tunnel"
+    if tunnel_mode:
+        _check_tunnel_inputs(ctx, args.no_tunnel)
+    processes = mode_processes(ctx.settings, ctx.layout, module_launcher())
     if args.no_tunnel:
         processes = [p for p in processes if p.name != "tunnel"]
-    required = [ctx.layout.bin_dir / "mcp-auth-proxy", desktop_commander_launcher(ctx.layout.desktop_commander_dir)]
+    required = [
+        ctx.layout.tunnel_client_binary if tunnel_mode else ctx.layout.bin_dir / "mcp-auth-proxy",
+        desktop_commander_launcher(ctx.layout.desktop_commander_dir),
+    ]
     required += [ctx.layout.bin_dir / "cloudflared"] if any(p.name == "tunnel" for p in processes) else []
     missing = [str(path) for path in required if not path.exists()]
     if missing:

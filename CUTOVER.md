@@ -65,5 +65,5 @@ The old unit files are in `.files` and the OAuth state was never touched: restor
 
 ## Not covered by this release
 
-Cloudflare login / tunnel creation (`computer chatgpt login`), the bounded watchdog (`doctor --heal`) and the `tunnel` mode arrive in
-later releases; an existing tunnel and its credentials are used as they are.
+The bounded watchdog (`doctor --heal`) arrives in a later release. `computer chatgpt login` (Cloudflare) and the experimental `tunnel` mode
+exist since 0.2.0 but are not part of this cutover: an existing tunnel and its credentials are used as they are, and the mode stays `public`.

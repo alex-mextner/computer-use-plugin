@@ -8,7 +8,7 @@ from agenttools_errors import DriftError
 
 from computerlib.targets.chatgpt.commands import Command
 from computerlib.targets.chatgpt.context import load_context
-from computerlib.targets.chatgpt.lifecycle import unit_names, wait_until_serving
+from computerlib.targets.chatgpt.lifecycle import not_serving_reason, unit_names, wait_until_serving
 
 
 def configure(parser: argparse.ArgumentParser) -> None:
@@ -24,7 +24,7 @@ def run(args: argparse.Namespace) -> int:
     if not wait_until_serving(ctx):
         raise DriftError(
             what="the stack did not start serving in time",
-            why="the shim or the proxy does not answer after the restart",
+            why=not_serving_reason(ctx) if ctx.settings.mode == "tunnel" else "the shim or the proxy does not answer after the restart",
             fix="run `computer chatgpt doctor`",
         )
     print("serving")

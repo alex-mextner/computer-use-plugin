@@ -7,9 +7,10 @@ starts at boot without an unlocked keychain.
 
 from __future__ import annotations
 
-import os
 import secrets
 from pathlib import Path
+
+from computerlib.targets.chatgpt.privatefile import write_private
 
 PASSWORD_VARIABLE = "PASSWORD"
 
@@ -19,19 +20,7 @@ def ensure_password(path: Path) -> bool:
     if read_password(path):
         path.chmod(0o600)
         return False
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # No O_TRUNC: the mode argument of os.open applies only to a NEW file, so an existing 0644 file would keep its mode. The
-    # permissions are fixed on the open descriptor BEFORE the secret is written, and the old content (an env file with no
-    # PASSWORD line) is truncated only after that.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-        os.ftruncate(fd, 0)
-    except OSError:
-        os.close(fd)
-        raise
-    with os.fdopen(fd, "w") as handle:
-        handle.write(f"{PASSWORD_VARIABLE}={secrets.token_urlsafe(24)}\n")
+    write_private(path, f"{PASSWORD_VARIABLE}={secrets.token_urlsafe(24)}\n")
     return True
 
 

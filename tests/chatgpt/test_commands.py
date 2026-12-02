@@ -75,10 +75,12 @@ def test_init_without_a_hostname_explains_what_to_pass(capsys: pytest.CaptureFix
     assert not config_file().exists()
 
 
-def test_the_tunnel_mode_is_refused_without_touching_the_saved_choice(capsys: pytest.CaptureFixture[str], machine: FakeMachine) -> None:
-    result = run_cli(capsys, "init", "--hostname", "dc.example.test", "--mode", "tunnel", "--lang", "en")
+def test_the_tunnel_mode_without_a_tunnel_id_explains_what_to_pass_and_saves_nothing(
+    capsys: pytest.CaptureFixture[str], machine: FakeMachine
+) -> None:
+    result = run_cli(capsys, "init", "--mode", "tunnel", "--lang", "en")
     assert result.code == 2
-    assert "not available" in result.err
+    assert "--tunnel-id" in result.err
     assert not config_file().exists()
 
 

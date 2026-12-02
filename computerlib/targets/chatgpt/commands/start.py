@@ -1,4 +1,5 @@
-"""`computer chatgpt start`: enable the units (they also start at boot) and wait until the stack serves."""
+"""`computer chatgpt start`: enable the units (they also start at boot) and wait until the stack serves (tunnel mode: until tunnel-client is
+ready and polling the control plane)."""
 
 from __future__ import annotations
 
@@ -9,7 +10,8 @@ from agenttools_errors import DriftError, MissingTargetError
 
 from computerlib.targets.chatgpt.commands import Command
 from computerlib.targets.chatgpt.context import load_context
-from computerlib.targets.chatgpt.lifecycle import unit_names, wait_until_serving
+from computerlib.targets.chatgpt.lifecycle import not_serving_reason, unit_names, wait_until_serving
+from computerlib.targets.chatgpt.tunnel import has_key, require_tunnel_id
 
 
 def configure(parser: argparse.ArgumentParser) -> None:
@@ -19,6 +21,14 @@ def configure(parser: argparse.ArgumentParser) -> None:
 
 def run(args: argparse.Namespace) -> int:
     ctx = load_context()
+    if ctx.settings.mode == "tunnel":
+        require_tunnel_id(ctx.settings.tunnel_id)
+        if not has_key(ctx.layout.tunnel_key_file):
+            raise MissingTargetError(
+                what="the tunnel runtime key is not stored",
+                why=f"{ctx.layout.tunnel_key_file} is missing or empty, so tunnel-client could not authenticate",
+                fix="run `computer chatgpt login --key-stdin` (or without the flag for a hidden prompt)",
+            )
     names = unit_names(ctx)
     missing = [n for n in names if not (ctx.layout.unit_dir / n).exists()]
     if missing:
@@ -37,7 +47,7 @@ def run(args: argparse.Namespace) -> int:
     if not wait_until_serving(ctx):
         raise DriftError(
             what="the stack did not start serving in time",
-            why=f"shim :{ctx.settings.shim_port} or proxy :{ctx.settings.proxy_port} does not answer",
+            why=not_serving_reason(ctx),
             fix="run `computer chatgpt doctor` and `journalctl --user -u " + names[0] + "`",
         )
     print("serving")
