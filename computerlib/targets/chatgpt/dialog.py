@@ -42,6 +42,38 @@ def public_fields(server_url: str, name: str = "Computer", host: str | None = No
     ]
 
 
+def tunnel_fields(tunnel_id: str, name: str = "Computer", host: str | None = None) -> list[Field]:
+    machine = host or socket.gethostname()
+    return [
+        Field("Icon (optional)", "skip", "cosmetic only"),
+        Field("Name", name, "the name you @-mention in a chat; letters only avoids confusion"),
+        Field("Description (optional)", f"Files and terminal on {machine}", "helps ChatGPT pick the tool; shown in the plugin list"),
+        Field("Connection", "Tunnel", 'not "Server URL": nothing is public, OpenAI relays the requests to this PC'),
+        Field("Tunnel", tunnel_id, 'pick it under "Available tunnels"; if it is absent choose "Enter tunnel ID instead" and paste this id'),
+        Field(
+            "Authentication",
+            "None (No authentication)",
+            "the tunnel is the access boundary: anyone in your OpenAI org/ChatGPT workspace with Tunnels Use can attach it; "
+            "NOT verified here: whether ChatGPT offers None for a tunnel connector",
+        ),
+        Field("Advanced OAuth settings", "leave closed", "only for OAuth"),
+        Field("I understand and want to continue", "tick it", "required: this server can run commands on this PC"),
+        Field("Request budget", "120 s per request", "OpenAI's hosted deadline: a tool call that takes longer fails"),
+        Field("One daemon per tunnel", "this PC only", "never start a second tunnel-client (or another unit) for the same tunnel id"),
+        Field("Button", "Create as a plugin", "then install the plugin and start a NEW chat"),
+    ]
+
+
+def tunnel_steps() -> list[str]:
+    return [
+        "Keep `computer chatgpt` running: discovery needs the daemon (the checklist below watches it).",
+        f"Open {SETTINGS_PAGE} in a signed-in ChatGPT web session (web only, not mobile).",
+        'Click "+" (plus) -> "Add custom MCP server".',
+        "Fill the fields below, tick the risk checkbox, click Create as a plugin.",
+        f"Install the plugin ({PERSONAL_PAGE}), open a new chat, type @ and pick it, and ask it to run `get_config`.",
+    ]
+
+
 def steps() -> list[str]:
     return [
         f"Open {SETTINGS_PAGE} in a signed-in ChatGPT web session (web only, not mobile).",
@@ -67,4 +99,19 @@ FAILURES: tuple[tuple[str, str], ...] = (
     ("Couldn't create MCP app, try again.", "retry; nothing reached this PC, so it is on ChatGPT's side"),
     ("invalid_client later on", "the OAuth state of this PC was wiped (`end --revoke`): create the connector again"),
     ("the login page says the password is wrong", "the password is the PASSWORD value in the file shown by `computer chatgpt connect`"),
+)
+
+TUNNEL_FAILURES: tuple[tuple[str, str], ...] = (
+    (
+        "the tunnel is not in the Available tunnels list",
+        'not associated with your ChatGPT workspace, the key lacks Tunnels Use, or it is under 30 s old: use "Enter tunnel ID instead"',
+    ),
+    (
+        "discovery or tool calls fail",
+        (
+            "tunnel-client is not running/ready, the tunnel id is wrong, the key lacks Tunnels Read+Use, or a call took over 120 s: "
+            "run `computer chatgpt doctor`"
+        ),
+    ),
+    ("Couldn't create MCP app, try again.", "retry; if the checklist below shows nothing arriving, it failed on ChatGPT's side"),
 )

@@ -56,6 +56,45 @@ BINARY_PINS: tuple[BinaryPin, ...] = (
     ),
 )
 
+
+@dataclass(frozen=True)
+class ZipMemberPin:
+    """A release published as a zip: the zip is pinned, and so is the one member that gets installed (the zip also carries other files)."""
+
+    name: str
+    version: str
+    machine: str
+    zip_sha256: str
+    member: str
+    member_sha256: str
+    url: str
+
+
+_TUNNEL_CLIENT_URL = "https://github.com/openai/tunnel-client/releases/download/v0.0.17/tunnel-client-v0.0.17-linux-{arch}.zip"
+
+# Both digests were recomputed from the official v0.0.17 release assets (gh release download + sha256sum, then the extracted member).
+# The zip also holds a bundled cloudflared, LICENSE and NOTICE: only `tunnel-client` is installed, by exact member name.
+ZIP_MEMBER_PINS: tuple[ZipMemberPin, ...] = (
+    ZipMemberPin(
+        "tunnel-client",
+        "v0.0.17",
+        "x86_64",
+        "bd6a57c6c0511644267cafadd13ffdb53ece0d753e0b88857f957e78a8fbc793",
+        "tunnel-client",
+        "e163ff89cfc3c8bd9d196fe3fd622ba39d009af9935e38432790f39eb9b6db01",
+        _TUNNEL_CLIENT_URL.format(arch="amd64"),
+    ),
+    ZipMemberPin(
+        "tunnel-client",
+        "v0.0.17",
+        "aarch64",
+        "f5060d0b63663268aab3ca310cb6110fa14867981db2b0657f679d8836a2daa0",
+        "tunnel-client",
+        "683afd34c71fca51670cf3d79d47abd5c717ecb3a52d721f3449c3ed41f36c60",
+        _TUNNEL_CLIENT_URL.format(arch="arm64"),
+    ),
+)
+
 DESKTOP_COMMANDER_PACKAGE = "@wonderwhy-er/desktop-commander"
 DESKTOP_COMMANDER_VERSION = "0.3.1"
 DESKTOP_COMMANDER_INTEGRITY = "sha512-cx7KTscLF951adHmDLVCDIVTqJ/Bg1LtdRILZoo5wa/UMeyOfMAuOJOEBulNMKBKb5Xd3nHDQnB9aXroN9Fw5A=="
@@ -66,6 +105,15 @@ def binary_pin(name: str, machine: str | None = None) -> BinaryPin | None:
     """The pin of `name` for this machine architecture, or None when no asset is pinned for it."""
     wanted = machine or platform.machine()
     for pin in BINARY_PINS:
+        if pin.name == name and pin.machine == wanted:
+            return pin
+    return None
+
+
+def zip_member_pin(name: str, machine: str | None = None) -> ZipMemberPin | None:
+    """The zip-member pin of `name` for this machine architecture, or None when no asset is pinned for it."""
+    wanted = machine or platform.machine()
+    for pin in ZIP_MEMBER_PINS:
         if pin.name == name and pin.machine == wanted:
             return pin
     return None

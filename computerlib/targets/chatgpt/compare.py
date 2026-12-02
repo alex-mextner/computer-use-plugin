@@ -68,9 +68,11 @@ INTRO = {
 }
 
 OUTRO = {
-    "en": "Default: public (verified on this PC). It never changes by itself. The tunnel backend is not in this release yet.\n"
+    "en": "Default: public (verified on this PC). It never changes by itself; the tunnel is opt-in:\n"
+    "`init --mode tunnel --tunnel-id <id>`.\n"
     "Both stop working when this PC sleeps. ChatGPT only needs to be open while you create the connector.\n",
-    "ru": "По умолчанию: public (проверено на этом ПК); сам по себе режим не меняется. Режима tunnel в этом выпуске ещё нет.\n"
+    "ru": "По умолчанию: public (проверено на этом ПК); сам по себе режим не меняется. Tunnel только явно:\n"
+    "`init --mode tunnel --tunnel-id <id>`.\n"
     "Оба режима перестают работать, когда ПК спит. ChatGPT нужен открытым только при создании коннектора.\n",
 }
 

@@ -12,7 +12,7 @@ uv tool install "hyper-computer @ git+https://github.com/alex-mextner/chatgpt-co
 ```
 
 Needs Python 3.13, Node.js 20+ (Desktop Commander), systemd `--user` for the always-on setup, and for the public mode a domain on
-Cloudflare. Nothing is downloaded by "latest": every binary is pinned with its sha256 and Desktop Commander is installed from a
+Cloudflare (for the tunnel mode an OpenAI Platform tunnel and key instead). Nothing is downloaded by "latest": every binary is pinned with its sha256 and Desktop Commander is installed from a
 bundled `package-lock.json` (`npm ci --ignore-scripts`).
 
 ## Quick start (ChatGPT, public mode)
@@ -44,7 +44,47 @@ request time limit            ~100 s (Cloudflare)               120 s (OpenAI)
 proven on this PC             yes                               not yet
 ```
 
-The default is `public` and never changes by itself. The `tunnel` mode (OpenAI Secure MCP Tunnel) is not in this release.
+The default is `public` and never changes by itself: no command, no fallback and no detected prerequisite switches to `tunnel`; only
+`init --mode tunnel` does, explicitly. A saved choice wins over the default, a flag wins over the saved choice, and `init` refuses to
+switch while the other mode's units are installed (`uninstall` first).
+
+## Tunnel mode (experimental)
+
+OpenAI's `tunnel-client` v0.0.17 runs the pinned Desktop Commander over stdio and relays ChatGPT's requests through OpenAI's own tunnel
+service: no domain, no Cloudflare, no proxy or shim, nothing listening on the internet. One unit, `computer-chatgpt-tunnel-client.service`.
+
+```sh
+computer chatgpt init --mode tunnel --tunnel-id tunnel_...   # pinned tunnel-client + Desktop Commander, one unit
+computer chatgpt login --key-stdin < runtime-key              # store the runtime API key (or run login for a hidden prompt)
+computer chatgpt start                                        # waits until tunnel-client is ready and polling OpenAI
+computer chatgpt connect                                      # Tunnel-connection fields for ChatGPT, then a live checklist
+```
+
+- You need an OpenAI Platform tunnel, associated with your ChatGPT workspace, and a runtime API key restricted to **Tunnels Read+Use**.
+  Create both in the Platform; this tool never creates or manages them.
+- The key is stored in `~/.config/computer/chatgpt/tunnel.key` (mode 600, even over an older wider file) and reaches the daemon as
+  `file:<path>`: never in an argument list, the environment, a unit, a log or any output. It is never read from an argument: `login`
+  takes it from standard input (`--key-stdin`) or a hidden prompt. `end --revoke` deletes the local copy (revoke the key in the
+  Platform too); `uninstall --purge` deletes it with the rest.
+- The tunnel id (`tunnel_` + 32 characters) is validated at `init` and `start`. Exactly one daemon may serve a tunnel id (stdio limit),
+  so never reuse an id that another `tunnel-client` already serves. The health endpoint is `127.0.0.1:8794` (`--tunnel-health-port`).
+- Installs: only the `tunnel-client` member of the pinned release zip (the zip's sha256 is checked before it is opened, the member's
+  after it is extracted; the bundled `cloudflared` and the rest are never extracted).
+- `status`, `doctor` and the `connect` checklist read the daemon's own health port: `unavailable`, `not_ready`, `awaiting_poll` (the control
+  plane has not accepted the key / id / network), `awaiting_discovery`, `awaiting_tool_call`, `connected`. Counters are baselined when the
+  watch starts. `connected` means a `tools/call` came through **your tunnel**; the daemon cannot say which OpenAI surface (ChatGPT, Codex,
+  the Responses API) sent it, so unlike the public mode no client label is verified.
+- `connect` prints the dialog fields of a Tunnel connection: Connection `Tunnel`, the tunnel id, authentication `None`, the 120 s per-request
+  budget and the one-daemon-per-tunnel rule. Anyone in your OpenAI org/workspace with Tunnels Use can attach the tunnel, and Desktop
+  Commander is a shell: use a personal org/workspace or keep the association tight.
+
+**Proven** (tests): the real `tunnel-client` v0.0.17 binary, started with the generated command line against a stand-in control plane and a
+stub stdio MCP server, polls with the key from its file, forwards `initialize`, `tools/list` and `tools/call`, posts the answers, and the
+state machine above follows it (opt-in: `COMPUTER_INTEGRATION=1 COMPUTER_TUNNEL_BIN=<binary>`). Everything else runs hermetically against a
+fake systemd and a stand-in health endpoint.
+
+**Not proven**: a real ChatGPT tool call through OpenAI's hosted tunnel on this machine; whether ChatGPT offers authentication `None` for a
+tunnel connector (the field list says so, the dialog may differ); that the 120 s budget suits long Desktop Commander calls.
 
 ## How public mode runs
 
@@ -66,17 +106,18 @@ an argument list.
 
 | Command | What it does |
 |---|---|
-| `init` | choose the mode, write the config, install the pinned pieces, create the password and unit files. Flags: `--mode`, `--hostname`, `--scheme`, `--tunnel-name`, `--proxy-port`, `--shim-port`, `--lang`, `--no-install`, `--no-units` |
+| `init` | choose the mode (default `public`), write the config, install the pinned pieces, create the password (public) and unit files. Flags: `--mode`, `--hostname`, `--scheme`, `--tunnel-name`, `--tunnel-id`, `--tunnel-health-port`, `--proxy-port`, `--shim-port`, `--lang`, `--no-install`, `--no-units` |
+| `login` | public: Cloudflare login, create the named tunnel, route the hostname (asks before touching DNS). Flags: `--tunnel-name`, `--yes`, `--skip-dns`. Tunnel mode: store the runtime API key. Flag: `--key-stdin` |
 | `start` | enable and start the stack, wait until it serves. Flags: `--no-wait`, `--no-linger` |
 | `stop` | stop the stack now (stays enabled for the next boot) |
 | `restart` | restart in start order and wait until it serves |
-| `end` | stop and disable; `--revoke` also deletes all OAuth sessions and registered clients. Fails (exit 1) when a unit is still running or enabled afterwards, and refuses a symlinked data dir |
-| `status` | units, local probes, last request and verified ChatGPT tool calls; `--json`; exit 3 when unhealthy |
+| `end` | stop and disable; `--revoke` also deletes all OAuth sessions and registered clients (tunnel mode: the stored runtime key). Fails (exit 1) when a unit is still running or enabled afterwards, and refuses a symlinked data dir |
+| `status` | units, local probes, last request and verified ChatGPT tool calls (tunnel mode: the daemon's state and counters); `--json`; exit 3 when unhealthy |
 | `logs` | the compact access log. Flags: `-n`/`--lines`, `--all`, `--tool`, `--rpc`, `--status`, `--client`, `--oauth` |
-| `doctor` | diagnose the chain end to end and say how to fix it, never restarts. Flags: `--local`, `--json` |
+| `doctor` | diagnose the chain end to end and say how to fix it, never restarts (tunnel mode: its own chain, nothing public). Flags: `--local`, `--json` |
 | `connect` | ChatGPT dialog fields, clipboard, live checklist. Flags: `--name`, `--no-open`, `--no-copy`, `--no-wait`, `--timeout` |
-| `run` | run the stack in the foreground without systemd (development, proofs on scratch ports); `--no-tunnel` |
-| `uninstall` | remove the unit files; `--purge` also deletes config, password, OAuth state, logs and binaries |
+| `run` | run the stack in the foreground without systemd (development, proofs on scratch ports); `--no-tunnel` (public mode) |
+| `uninstall` | remove the unit files; `--purge` also deletes config, password, tunnel key, OAuth state, logs and binaries |
 | `shim`, `quiet` | internal: what the units run. `shim` takes `--external-url`, `--listen-port`, `--upstream-port`, `--log-file` |
 
 Exit codes: 0 ok, 1 internal error, 2 usage or configuration, 3 unhealthy or not connected, 5 something missing, 7 network, 8
@@ -102,7 +143,8 @@ a repeated `client_id`, a body too big to read whole) is attributed to nobody.
 uv sync --group dev
 uv run ruff check . && uv run pyright && uv run pytest -q
 COMPUTER_INTEGRATION=1 COMPUTER_PROXY_BIN=/path/to/mcp-auth-proxy uv run pytest tests/chatgpt/test_end_to_end.py
+COMPUTER_INTEGRATION=1 COMPUTER_TUNNEL_BIN=/path/to/tunnel-client uv run pytest tests/chatgpt/test_tunnel_end_to_end.py
 ```
 
-The integration tests start the real `mcp-auth-proxy` on scratch ports with a stub MCP server behind it. Never develop against a running
+The integration tests start the real `mcp-auth-proxy`, or the real `tunnel-client` against a stand-in control plane, on scratch ports with a stub MCP server behind it. Never develop against a running
 install: use a scratch `HOME` and other ports (see AGENTS.md).
