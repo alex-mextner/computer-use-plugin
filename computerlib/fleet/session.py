@@ -29,6 +29,7 @@ from typing import cast
 from computerlib.jsonvalue import as_dict, is_object
 
 ONLINE = "online"
+STARTING = "starting"
 OFFLINE = "offline"
 PENDING_AUTH = "pending-auth"
 UNREACHABLE = "unreachable"
@@ -216,6 +217,14 @@ class MemberSession:
         try:
             answer = self.request("initialize", params, timeout)
         except CallTimeout:
+            if proc.poll() is None:
+                # ssh is still up and said nothing it could explain: what the member logged before going quiet is no verdict on
+                # the silence, so the state is unreachable and the timeout is named; the last line is only detail.
+                last = _short(self._hello_stderr[-1]) if self._hello_stderr else ""
+                said = f"; it last said: {last}" if last else ""
+                raise MemberError(
+                    UNREACHABLE, f"the session to {self.name} failed: no answer to the MCP handshake within {timeout:g} s{said}"
+                ) from None
             raise self._explain(f"no answer to the MCP handshake within {timeout:g} s") from None
         if not is_object(answer.get("result")):
             raise MemberError(

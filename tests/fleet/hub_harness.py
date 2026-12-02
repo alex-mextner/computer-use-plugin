@@ -128,6 +128,7 @@ class ScriptedSession:
         self.last_used = time.monotonic()
         self.closed = threading.Event()
         self.closing = threading.Event()
+        self.starting = threading.Event()  # set once the hub is inside `start`: the handshake is in flight
         self.requests: list[tuple[int, str, dict[str, object]]] = []
         self.arrived = threading.Event()
         self.id_published = threading.Event()
@@ -138,11 +139,17 @@ class ScriptedSession:
         self._lock = threading.Lock()
 
     def start(self, hub_version: str, timeout: float) -> dict[str, object]:
-        del hub_version, timeout
+        del hub_version
+        self.factory.start_timeouts.append(timeout)
+        self.starting.set()
         if self.factory.start_gate is not None:
             assert self.factory.start_gate.wait(30), "the test never released the session start"
         if self.factory.start_error is not None:
             raise self.factory.start_error
+        if self.factory.handshake_seconds > timeout:  # a member that cold-starts slower than the hub waits: no answer in time
+            raise MemberError(
+                UNREACHABLE, f"the session to {self.name} failed: no answer to the MCP handshake within {timeout:g} s"
+            )
         return {"serverInfo": {"name": "desktop-commander", "version": "0.3.2"}, "_meta": {IDENTITY_KEY: {"hostname": self.name}}}
 
     def alive(self) -> bool:
@@ -210,6 +217,10 @@ class SessionFactory:
         self.made: list[ScriptedSession] = []
         self.hold_calls = False
         self.start_gate: threading.Event | None = None
+        self.start_timeouts: list[float] = []  # the timeout every `start` was given, in order
+        self.handshake_seconds = (
+            0.0  # simulated time a cold start takes: longer than the timeout it was given fails like a real one
+        )
         self.close_gate: threading.Event | None = None
         self.start_error: MemberError | None = None
         self.fail_calls_with: Exception | None = None

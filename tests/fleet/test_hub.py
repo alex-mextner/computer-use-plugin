@@ -255,6 +255,20 @@ def test_list_machines_reports_state_and_reason_for_every_kind_of_member(setup: 
     assert rows["parked"] == {"name": "parked", "state": "disabled", "online": False, "reason": "powered off"}
 
 
+def test_list_machines_waits_for_a_slow_cold_start_within_connect_timeout_and_names_the_timeout_beyond_it(setup: Setup) -> None:
+    world, tmp_path, monkeypatch = setup
+    members = [world.add_member("slow", mode="slow:3"), world.add_member("stuck", mode="slow:30")]
+    with start_hub(world, tmp_path, monkeypatch, members, settings="connect_timeout = 6") as hub:
+        began = time.monotonic()
+        rows = hub.machines()
+        elapsed = time.monotonic() - began
+    slow = rows["slow"]
+    assert slow["state"] == "online" and cast("int", slow["latency_ms"]) >= 3000, slow
+    stuck = rows["stuck"]
+    assert stuck["state"] == "unreachable" and "within 6 s" in str(stuck["reason"]), stuck
+    assert elapsed < 6 + 5, "list_machines did not stay within connect_timeout plus its slack"
+
+
 def test_a_disabled_member_is_never_contacted_and_says_why(setup: Setup) -> None:
     world, tmp_path, monkeypatch = setup
     member = world.add_member("parked")

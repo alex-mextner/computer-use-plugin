@@ -278,7 +278,7 @@ The model sees the same Desktop Commander tools as before. With members in `flee
 optional argument, `machine` (an enum of `local` and the members, default `local`), and adds one tool, `list_machines`. A call
 with `machine=alpha` runs on alpha: the hub strips `machine` and sends the call over a persistent `ssh` stdio session to
 `computer mcp serve --local-only` there; the answer comes back under the caller's own request id. `list_machines` answers for
-every machine with `name`, `state` (`online`, `offline`, `pending-auth`, `unreachable` or `disabled`), the `reason` when it is not
+every machine with `name`, `state` (`online`, `starting`, `offline`, `pending-auth`, `unreachable` or `disabled`), the `reason` when it is not
 online, `last_seen`, `hostname`, `os`, `arch`, the versions, free memory, the memory a session of it uses and whether `write_pdf` works there. A `machine` that is
 not in the list is refused with the list of valid names. The answers of `start_process` and `list_sessions` end with a text item
 `[machine: <name>]`, so a PID read later is known to belong to that machine.
@@ -292,8 +292,12 @@ computer chatgpt fleet install clvm --yes       # installs what is missing (user
 computer chatgpt fleet status                   # reachability, versions, latency, drift of every member
 ```
 
-No restart of the bridge is needed (`computer mcp serve` re-reads `fleet.toml` within a second); ChatGPT shows the new `machine`
-values after the connector's tools are refreshed (Plugins -> the connector -> refresh). `fleet add` makes the key
+After `fleet add`, `fleet remove` or `fleet install`, restart the bridge (`systemctl --user restart computer-chatgpt-bridge`, or
+`<unit-prefix>-bridge` when `chatgpt init` ran with `--unit-prefix`) and refresh the connector's tools in ChatGPT (Plugins -> the
+connector -> refresh) so the new `machine` values show: `computer mcp serve` re-reads `fleet.toml` within a second, but the public
+`tools/list` has been seen to stay stale until the restart (ticket #87: the tools without `machine` and `list_machines`). The
+restart ends every session of the hub's own Desktop Commander and of the members (their PIDs are gone) and a request that arrives
+while it runs can answer 502, so do it between jobs. `fleet add` makes the key
 `~/.config/computer/chatgpt/fleet/id_ed25519` (mode 600, no passphrase: the hub starts unattended) on first use and prints only
 the public half. The host key of the member is taken from your own `known_hosts` when you already trust it, else scanned: the
 fingerprints are shown and nothing is trusted until you compare them with the machine's own and re-run the same command with
@@ -328,7 +332,7 @@ problem (key mode, unpinned host key, a member that is pending-auth, version dri
 ```toml
 [settings]
 call_timeout = 600       # seconds a call to a member may run before it fails (default 600)
-connect_timeout = 20     # seconds for the ssh handshake of a new session (default 20)
+connect_timeout = 20     # seconds a new session's MCP handshake (ssh login + Desktop Commander start) may take, for a call and for the list_machines probe alike (default 20; a cold start of a small board can take 20 s or more)
 idle_seconds = 900       # close a member's session after this long without a call; 0 never (default 900)
 max_output = 1000000     # characters of text one call may return; 0 no limit (default 1000000)
                          # call_timeout and connect_timeout must be above 0 and at most 86400; idle_seconds and max_output may not be negative
@@ -355,8 +359,15 @@ raise `idle_seconds` for long jobs, or run them with `nohup` and read the files.
 machine named; the hub then pings the member: an answer keeps the session (the call may still be running there), none closes
 it. A member that is down costs only the calls addressed to it: they answer `isError` with the machine, its state and the cause
 (`pending-auth: the hub's ssh key is not authorised on X: run fleet install X --yes`), the other machines, `tools/list` and
-`initialize` never wait on it. `list_machines` pings the members that have an open session and probes the others (a short handshake,
-then closed); one probe round runs at a time and a status younger than 30 s is reused, so a model that retries it cannot start a
+`initialize` never wait on it. `list_machines` pings the members that have an open session and probes the others (a handshake
+limited by `connect_timeout`, then closed); the members are probed at once and the call answers within `connect_timeout` + 10 s
+(a hung open session first costs a 5 s ping), never after more than 80 s (Cloudflare cuts a request at about 100 s), counted from
+when the call arrives, whatever a member does. A member that a call is already starting, or whose probe is still within what a
+handshake may take when the call has to answer, is `starting` (waking up, not `unreachable`: ask again shortly; the outcome is
+kept for the next call); a probe that has run longer than a ping plus `connect_timeout` is `unreachable`, the reason saying the
+probe is stuck. `list_machines` never starts a second probe on a member whose probe still runs, but a call to that member
+starts its own handshake. One probe round runs at a time and a status younger than 30 s is reused, so a model that retries it
+cannot start a
 Desktop Commander on every member at once. `fleet status` shares the probe: a probe younger than 30 s is served from the cache
 (`--refresh` probes now); the cache is `~/.config/computer/chatgpt/fleet/status.json`. A client that cancels a call to a member
 ends it at once (nothing is answered, the slot is free again). Editing a member's `ssh`, `user` or `computer` in `fleet.toml`

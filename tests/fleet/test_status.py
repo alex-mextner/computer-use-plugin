@@ -6,12 +6,16 @@ import os
 import stat
 import subprocess
 import sys
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
+
 from computerlib import package_version
 from computerlib.fleet import status
-from computerlib.fleet.config import fleet_dir
+from computerlib.fleet.config import Member, fleet_dir
+from computerlib.fleet.session import UNREACHABLE, MemberError
 from computerlib.fleet.status import MemberStatus
 from computerlib.pins import DESKTOP_COMMANDER_VERSION
 
@@ -74,3 +78,56 @@ def test_drift_compares_with_the_hubs_pinned_versions() -> None:
     assert status.drift_of(package_version(), "0.0.1") == (
         f"Desktop Commander 0.0.1 here, {DESKTOP_COMMANDER_VERSION} pinned by the hub",
     )
+
+
+class _Clock:
+    """What `status` sees as the `time` module: one clock that only the stand-in session moves."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def time(self) -> float:
+        return self.now
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+class _SlowSession:
+    """A `MemberSession` whose handshake takes `takes` seconds of `clock`, then answers or fails."""
+
+    def __init__(self, clock: _Clock, takes: float, fails: bool) -> None:
+        self.clock, self.takes, self.fails = clock, takes, fails
+
+    def start(self, hub_version: str, timeout: float) -> dict[str, object]:
+        del hub_version, timeout
+        self.clock.now += self.takes
+        if self.fails:
+            raise MemberError(UNREACHABLE, "no answer to the MCP handshake")
+        return {"serverInfo": {"name": "desktop-commander", "version": DESKTOP_COMMANDER_VERSION}}
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_slow_probe_is_stamped_when_its_handshake_ends_so_the_next_look_can_reuse_it(
+    monkeypatch: pytest.MonkeyPatch, fails: bool
+) -> None:
+    clock = _Clock()
+
+    def slow_session(name: str, argv: Sequence[str]) -> _SlowSession:
+        del name, argv
+        return _SlowSession(clock, 40.0, fails)
+
+    def argv(member: Member) -> list[str]:
+        return [member.ssh]
+
+    monkeypatch.setattr(status, "time", clock)
+    monkeypatch.setattr(status, "MemberSession", slow_session)
+    monkeypatch.setattr(status, "session_argv", argv)
+    found = status.probe(Member(name="alpha", ssh="alpha"), 60.0)
+    assert found.checked_at == 1040.0, "stamped when the handshake began: a 40 s start is already older than the cache"
+    assert found.checked_at + status.CACHE_MAX_AGE > clock.now
+    if not fails:
+        assert found.state == "online" and found.last_seen == 1040.0 and found.latency_ms == 40000

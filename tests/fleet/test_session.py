@@ -135,3 +135,17 @@ def test_a_request_abandoned_before_it_is_sent_is_never_written(session: MemberS
     assert written == []
     monkeypatch.undo()
     assert session.alive()
+
+
+def test_a_handshake_timeout_names_the_timeout_even_when_the_member_logged_before_going_quiet() -> None:
+    # A log line with a phrase the ssh rules know ("timed out") must not turn the silence into a network verdict that hides it.
+    quiet = (
+        "import sys, time; sys.stderr.write('desktop-commander: timed out loading configuration\\n'); "
+        "sys.stderr.flush(); time.sleep(30)"
+    )
+    member = MemberSession("noisy", [sys.executable, "-c", quiet])
+    with pytest.raises(MemberError) as caught:
+        member.start("1", 1.0)
+    assert "no answer to the MCP handshake within 1 s" in caught.value.reason
+    assert caught.value.state == "unreachable"
+    assert not member.alive()

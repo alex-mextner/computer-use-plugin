@@ -4,9 +4,11 @@ is not active. Races are made deterministic with events; no member process, no s
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import threading
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import cast
@@ -356,6 +358,253 @@ def test_list_machines_never_keeps_an_idle_session_alive(
     replies.wait()
     assert any(method == "ping" for _, method, _ in member.requests)
     assert member.last_used == 12.5, "a list_machines refreshed the idle clock of a session nobody used"
+
+
+_LIST_IDS = itertools.count(1000)
+
+
+def _machines(hub: Hub) -> dict[str, dict[str, object]]:
+    replies = Replies()
+    _dispatch(hub, _call(next(_LIST_IDS), "list_machines"), replies)
+    machines = cast("list[object]", json.loads(replies.text())["machines"])
+    return {str(as_dict(row)["name"]): as_dict(row) for row in machines}
+
+
+@pytest.fixture
+def probing_sessions(sessions: SessionFactory, monkeypatch: pytest.MonkeyPatch) -> SessionFactory:
+    """`sessions`, also behind the probe `list_machines` runs (status.probe builds its own session)."""
+    monkeypatch.setattr(fleet_status, "MemberSession", sessions)
+
+    def argv(member: Member) -> list[str]:
+        return [member.ssh]
+
+    monkeypatch.setattr(fleet_status, "session_argv", argv)
+    return sessions
+
+
+# The cold starts are simulated (the stand-in session fails a handshake longer than the timeout it was given), so a 12 s start of
+# the real Desktop Commander on a slow board is pinned without a 12 s test.
+@pytest.mark.parametrize(
+    ("connect_timeout", "cold_start", "state"),
+    [(20, 12.0, "online"), (30, 21.5, "online"), (60, 59.0, "online"), (5, 12.0, "unreachable")],
+)
+def test_a_probe_waits_for_connect_timeout_not_for_a_fixed_ten_seconds(
+    hub: Hub, probing_sessions: SessionFactory, connect_timeout: int, cold_start: float, state: str
+) -> None:
+    write_fleet({"alpha": "alpha"}, settings=f"connect_timeout = {connect_timeout}")
+    probing_sessions.handshake_seconds = cold_start
+    row = _machines(hub)["alpha"]
+    assert row["state"] == state, row
+    assert probing_sessions.start_timeouts == [float(connect_timeout)], "the probe was given another timeout than connect_timeout"
+
+
+def test_a_member_whose_first_handshake_is_in_flight_is_starting_not_unreachable_and_is_not_probed_again(
+    hub: Hub, probing_sessions: SessionFactory
+) -> None:
+    write_fleet({"alpha": "alpha"}, settings="connect_timeout = 30")
+    probing_sessions.start_gate = threading.Event()
+    call = Replies()
+    _dispatch(hub, _call(1, "whoami", {"machine": "alpha"}), call)
+    until(lambda: bool(probing_sessions.made) and probing_sessions.made[0].starting.is_set(), "the first handshake began")
+    row = _machines(hub)["alpha"]
+    assert row["state"] == "starting" and row["online"] is False, row
+    assert "handshake" in str(row["reason"]) and "30 s" in str(row["reason"]), row
+    assert len(probing_sessions.made) == 1, "list_machines started a second handshake on a member that is already starting"
+    probing_sessions.start_gate.set()
+    assert call.text() == "done by alpha"
+    assert _machines(hub)["alpha"]["state"] == "online"
+
+
+@dataclass
+class Wedge:
+    """The probe `list_machines` runs, replaced: a member named `slow` answers only when released, every probe is counted."""
+
+    release: threading.Event = field(default_factory=threading.Event)
+    probed: list[str] = field(default_factory=lambda: cast("list[str]", []))
+
+
+@pytest.fixture
+def wedge(monkeypatch: pytest.MonkeyPatch) -> Iterator[Wedge]:
+    held = Wedge()
+
+    def probe(member: Member, timeout: float, previous: fleet_status.MemberStatus | None = None) -> fleet_status.MemberStatus:
+        del timeout, previous
+        held.probed.append(member.name)
+        if member.name == "slow":
+            assert held.release.wait(30), "the test never released the probe"
+        return fleet_status.MemberStatus(name=member.name, state="online", checked_at=hub_module.time.time())
+
+    monkeypatch.setattr(fleet_status, "probe", probe)
+    yield held
+    held.release.set()
+
+
+def _quick_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A round that ends 0.5 s after the call, and a handshake that may take 0.35 s: a probe past that is stuck."""
+    monkeypatch.setattr(hub_module, "_ROUND_SLACK_SECONDS", 0.2)
+    monkeypatch.setattr(hub_module, "_PING_SECONDS", 0.05)
+
+
+def test_a_probe_that_outlives_a_handshake_is_reported_stuck_and_is_not_started_again(
+    hub: Hub, wedge: Wedge, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _quick_limits(monkeypatch)
+    write_fleet({"slow": "slow", "quick": "quick"}, settings="connect_timeout = 0.3")
+    began = time.monotonic()
+    rows = _machines(hub)
+    assert time.monotonic() - began < 5, "list_machines waited for a probe past connect_timeout plus its slack"
+    assert rows["quick"]["state"] == "online"
+    slow = rows["slow"]
+    assert slow["state"] == "unreachable" and "probe of slow" in str(slow["reason"]) and "0.3 s" in str(slow["reason"]), slow
+    assert _machines(hub)["slow"]["state"] == "unreachable"
+    assert sorted(wedge.probed) == ["quick", "slow"], "an asking model started a second probe on a member whose probe still ran"
+    wedge.release.set()
+    until(lambda: _machines(hub)["slow"]["state"] == "online", "the finished probe was kept for the next list_machines")
+    assert sorted(wedge.probed) == ["quick", "slow"]
+
+
+def test_a_probe_still_within_a_handshake_when_the_round_ends_is_starting(
+    hub: Hub, wedge: Wedge, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(hub_module, "_MAX_ROUND_SECONDS", 0.3)  # the connector's own limit comes before connect_timeout does
+    write_fleet({"slow": "slow"}, settings="connect_timeout = 30")
+    row = _machines(hub)["slow"]
+    assert row["state"] == "starting" and "30 s" in str(row["reason"]), row
+    wedge.release.set()
+    until(lambda: _machines(hub)["slow"]["state"] == "online", "the finished probe was kept for the next list_machines")
+    assert wedge.probed == ["slow"]
+
+
+def test_calls_that_queue_behind_a_round_share_its_deadline(hub: Hub, wedge: Wedge, monkeypatch: pytest.MonkeyPatch) -> None:
+    del wedge
+    monkeypatch.setattr(hub_module, "_MAX_ROUND_SECONDS", 1.0)
+    write_fleet({"slow": "slow"}, settings="connect_timeout = 30")
+    replies = [Replies(), Replies()]
+    began = time.monotonic()
+    for number, reply in enumerate(replies):
+        _dispatch(hub, _call(900 + number, "list_machines"), reply)
+    for reply in replies:
+        reply.wait()
+    assert time.monotonic() - began < 1.7, "the second call waited out a whole round of its own behind the first"
+
+
+def test_a_call_that_opens_a_session_while_a_probe_is_stuck_makes_the_member_online(
+    hub: Hub, sessions: SessionFactory, wedge: Wedge, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _quick_limits(monkeypatch)
+    write_fleet({"slow": "slow"}, settings="connect_timeout = 0.3")
+    assert _machines(hub)["slow"]["state"] == "unreachable"
+    assert _answered(hub, sessions, 1, "slow") == "done by slow"
+    assert _machines(hub)["slow"]["state"] == "online"
+    assert wedge.probed == ["slow"], "the member was probed again beside a session a call had just opened"
+
+
+def test_a_probe_that_outlives_a_route_change_does_not_overwrite_the_new_members_status(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _quick_limits(monkeypatch)
+    release = threading.Event()
+
+    def probe(member: Member, timeout: float, previous: fleet_status.MemberStatus | None = None) -> fleet_status.MemberStatus:
+        del timeout, previous
+        now = hub_module.time.time()
+        if member.ssh == "old-host":
+            assert release.wait(30), "the test never released the old probe"
+            return fleet_status.MemberStatus(name=member.name, state="online", hostname="old-host", checked_at=now)
+        return fleet_status.MemberStatus(name=member.name, state="unreachable", reason="the new host is down", checked_at=now)
+
+    monkeypatch.setattr(fleet_status, "probe", probe)
+    settings = "connect_timeout = 0.3"
+    write_fleet({"alpha": "old-host"}, settings=settings)
+    try:
+        assert _machines(hub)["alpha"]["state"] == "unreachable"  # the old probe is stuck
+        write_fleet({"alpha": "brand-new-host"}, settings=settings)
+        assert "the new host is down" in str(_machines(hub)["alpha"]["reason"])
+    finally:
+        release.set()
+    until(lambda: not any(t.name == "fleet-list-alpha" and t.is_alive() for t in threading.enumerate()), "the old probe ended")
+    assert "the new host is down" in str(_machines(hub)["alpha"]["reason"]), "the old host's late answer replaced the new one's"
+
+
+def test_a_probe_that_fails_late_does_not_hide_a_member_a_call_has_since_brought_online(
+    hub: Hub, sessions: SessionFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _quick_limits(monkeypatch)
+    release = threading.Event()
+
+    def probe(member: Member, timeout: float, previous: fleet_status.MemberStatus | None = None) -> fleet_status.MemberStatus:
+        del timeout, previous
+        assert release.wait(30), "the test never released the probe"
+        return fleet_status.MemberStatus(
+            name=member.name, state="unreachable", reason="late failure", checked_at=hub_module.time.time()
+        )
+
+    monkeypatch.setattr(fleet_status, "probe", probe)
+    write_fleet({"slow": "slow"}, settings="connect_timeout = 0.3")
+    try:
+        assert _machines(hub)["slow"]["state"] == "unreachable"
+        assert _answered(hub, sessions, 1, "slow") == "done by slow"  # a call opens a session and files `online`
+    finally:
+        release.set()
+    until(lambda: not any(t.name == "fleet-list-slow" and t.is_alive() for t in threading.enumerate()), "the probe ended")
+    assert _machines(hub)["slow"]["state"] == "online", "the probe's late failure replaced the status of a working session"
+
+
+def test_editing_only_a_note_does_not_start_a_second_probe(hub: Hub, wedge: Wedge, monkeypatch: pytest.MonkeyPatch) -> None:
+    _quick_limits(monkeypatch)
+    write_fleet({"slow": "slow"}, settings="connect_timeout = 0.3")
+    assert _machines(hub)["slow"]["state"] == "unreachable"
+    path = hub_module.fleet_config.config_path()
+    path.write_text('[settings]\nconnect_timeout = 0.3\n\n[members.slow]\nssh = "slow"\nnote = "edited while probing"\n')
+    _machines(hub)
+    assert wedge.probed == ["slow"], "a change that does not move the route started a second handshake"
+
+
+def test_a_session_that_died_by_itself_does_not_make_every_list_machines_probe_again(
+    hub: Hub, probing_sessions: SessionFactory
+) -> None:
+    write_fleet({"alpha": "alpha"}, settings="connect_timeout = 30")
+    assert _answered(hub, probing_sessions, 1) == "done by alpha"
+    probing_sessions.made[0].closed.set()  # the member rebooted: the registered session is dead
+    assert _machines(hub)["alpha"]["state"] == "online"
+    assert _machines(hub)["alpha"]["state"] == "online"
+    assert len(probing_sessions.made) == 2, "a fresh status was not reused beside a dead registered session"
+
+
+def test_a_cached_failure_does_not_hide_a_session_a_call_is_starting(hub: Hub, probing_sessions: SessionFactory) -> None:
+    write_fleet({"alpha": "alpha"}, settings="connect_timeout = 30")
+    probing_sessions.start_error = MemberError(UNREACHABLE, "alpha is down")
+    assert _machines(hub)["alpha"]["state"] == "unreachable"  # filed: younger than the cache age
+    probing_sessions.start_error = None
+    probing_sessions.start_gate = threading.Event()
+    call = Replies()
+    _dispatch(hub, _call(1, "whoami", {"machine": "alpha"}), call)
+    until(lambda: len(probing_sessions.made) == 2 and probing_sessions.made[1].starting.is_set(), "the call's handshake began")
+    assert _machines(hub)["alpha"]["state"] == "starting"
+    probing_sessions.start_gate.set()
+    assert call.text() == "done by alpha"
+    assert _machines(hub)["alpha"]["state"] == "online"
+
+
+def test_a_hung_open_session_is_closed_and_the_probe_that_follows_is_waited_for_not_started_again(
+    hub: Hub, probing_sessions: SessionFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(hub_module, "_ROUND_SLACK_SECONDS", 0.2)
+    write_fleet({"alpha": "alpha"}, settings="connect_timeout = 0.3")
+    assert _answered(hub, probing_sessions, 1) == "done by alpha"  # an open session and a fresh status
+    monkeypatch.setattr(fleet_status, "CACHE_MAX_AGE", 0.0)  # the status is stale: the session is pinged ...
+    probing_sessions.ping_error = CallTimeout()  # ... the member does not answer ...
+    probing_sessions.start_gate = threading.Event()  # ... and nor does the handshake that follows
+    try:
+        assert _machines(hub)["alpha"]["state"] == "starting"
+        assert probing_sessions.made[0].closed.is_set(), "the session that did not answer a ping was kept"
+        assert _machines(hub)["alpha"]["state"] == "starting"
+        assert len(probing_sessions.made) == 2, "a second handshake was started while the first still ran"
+    finally:
+        probing_sessions.start_gate.set()
+    monkeypatch.setattr(fleet_status, "CACHE_MAX_AGE", 30.0)
+    until(lambda: _machines(hub)["alpha"]["state"] == "online", "the finished probe was kept for the next list_machines")
+    assert len(probing_sessions.made) == 2
 
 
 # ---- labelled local calls (K7) -----------------------------------------------------------------------------------------------

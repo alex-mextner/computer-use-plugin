@@ -2,8 +2,9 @@
 
 Members are listed in fleet.toml next to the chatgpt config; the hub reaches each over ssh with ONE dedicated key and starts its
 Desktop Commander on demand (no tunnel, no public URL, no connector, no long-running unit on a member). Subcommands: `add`,
-`remove`, `list`, `status`, `install`, `doctor`. `computer mcp serve` reads the file, so a change needs no restart of the
-bridge. Nothing is written to a member without `--yes`, after the exact authorized_keys line has been shown; the key is
+`remove`, `list`, `status`, `install`, `doctor`. `computer mcp serve` reads the file within a second, but the connector's public
+tools/list stays stale until the bridge is restarted (README, ticket #87). Nothing is written to a member without `--yes`, after
+the exact authorized_keys line has been shown; the key is
 authorised over the owner's own ssh access, never by guessing a password. The private key and the login password are never
 printed.
 `fleet add` on a member that exists changes only the flags given (user, computer path, idle time ... survive: the tool's own

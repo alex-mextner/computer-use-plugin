@@ -4,7 +4,8 @@ WHAT: `FleetConfig` is the list of members plus the session timings; `config_pat
 dedicated ssh key, the fleet known_hosts and the probe cache live (all under the chatgpt target's config directory, so one
 `computer chatgpt` directory holds everything a hub owns).
 HOW IT IS REACHED: `computer chatgpt fleet add|remove|...` edit it; `computer mcp serve` reads it on every tools/list and call
-(mtime-checked), so a member added while the hub runs shows up without a restart.
+(mtime-checked), so a member added while the hub runs is routable within a second (the connector's public tools/list needs the
+bridge restarted to show it, README).
 INVARIANTS: an absent or empty file means "no fleet": nothing else in the program changes behaviour. A member name or ssh target
 that could be read as an ssh option (leading `-`) or carry whitespace is refused, because both end up in an ssh argv and in an
 authorized_keys line.

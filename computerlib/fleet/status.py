@@ -27,7 +27,7 @@ from typing import cast
 from computerlib import package_version
 from computerlib.fileio import atomic_write
 from computerlib.fleet.config import Member, fleet_dir
-from computerlib.fleet.session import DISABLED, IDENTITY_KEY, ONLINE, MemberError, MemberSession
+from computerlib.fleet.session import DISABLED, IDENTITY_KEY, ONLINE, STARTING, MemberError, MemberSession
 from computerlib.fleet.ssh import session_argv
 from computerlib.jsonvalue import as_dict, is_object
 from computerlib.pins import DESKTOP_COMMANDER_VERSION
@@ -109,6 +109,13 @@ def failed(name: str, error: MemberError, now: float, previous: MemberStatus | N
     return replace(base, state=error.state, reason=error.reason, checked_at=now, latency_ms=None)
 
 
+def starting(name: str, reason: str, now: float, previous: MemberStatus | None) -> MemberStatus:
+    """A member whose handshake has not ended yet: neither up nor failed. The facts of its last good contact stay for reference.
+    Never recorded in the cache: it says nothing about the member, only that an answer is still on its way."""
+    base = previous or MemberStatus(name=name, state=STARTING)
+    return replace(base, state=STARTING, reason=reason, checked_at=now, latency_ms=None)
+
+
 def disabled(member: Member, now: float) -> MemberStatus:
     return MemberStatus(
         name=member.name, state=DISABLED, reason=member.note or "disabled in fleet.toml (enabled = false)", checked_at=now
@@ -116,19 +123,19 @@ def disabled(member: Member, now: float) -> MemberStatus:
 
 
 def probe(member: Member, timeout: float, previous: MemberStatus | None = None) -> MemberStatus:
-    """Start the member's session, shake hands and close it: one real round trip over the hub's key."""
-    now = time.time()
+    """Start the member's session, shake hands and close it: one real round trip over the hub's key. The status is stamped when
+    the handshake ends, not when it began: a cold start of 40 s must not hand back a status that is already past CACHE_MAX_AGE."""
     if not member.enabled:
-        return disabled(member, now)
+        return disabled(member, time.time())
     session = MemberSession(member.name, session_argv(member))
     began = time.monotonic()
     try:
         result = session.start(package_version(), timeout)
     except MemberError as error:
-        return failed(member.name, error, now, previous)
+        return failed(member.name, error, time.time(), previous)
     finally:
         session.close()
-    return status_of_result(member.name, result, round((time.monotonic() - began) * 1000), now)
+    return status_of_result(member.name, result, round((time.monotonic() - began) * 1000), time.time())
 
 
 # ---- the cache ------------------------------------------------------------------------------------------------------------
