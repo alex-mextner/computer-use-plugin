@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.3
+
+- `computer mcp install` no longer downloads puppeteer's Chrome for Testing (about 150 MB) and no longer warns that "the browser for
+  PDF output was not downloaded" (#97). `computer` does not provide `write_pdf`, so nothing needs the browser; `npm ci
+  --ignore-scripts` (unchanged) never runs puppeteer's own download. Removed with it: the direct `node install.mjs` run, the
+  `node-options` lookup that fed it and its tests. An already downloaded browser in `~/.cache/puppeteer` is left alone.
+
 ## 0.6.2
 
 - `computer` no longer reports `write_pdf` or AppArmor as a gap (#94). Removed: the AppArmor/userns detector (`pdf_sandbox`), the

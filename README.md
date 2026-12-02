@@ -79,21 +79,6 @@ login in front of Desktop Commander, and a small shim that adds what ChatGPT's c
   With members in `fleet.toml`, plain `computer mcp serve` (and `--terminal-only`) is a fleet hub: see "One connector, many
   machines". Without members nothing differs from before.
 
-### Browser download for PDF output
-
-Desktop Commander's `write_pdf` (default MCP and Claude profiles) renders with Chrome. `computer` neither requires it nor checks that
-it can work: no AppArmor, sandbox or Chrome availability check runs, and no command reports `write_pdf` as a gap. `computer mcp
-install` still downloads puppeteer's Chrome for Testing (puppeteer's postinstall, run with node directly) and only warns when that
-fails. The download gets npm's
-`node-options` setting as `NODE_OPTIONS`, as it would under npm: when an npmrc sets it (for example `node-options=--use-system-ca`
-behind a TLS-intercepting proxy), it replaces your own `NODE_OPTIONS` for the download instead of being appended, because two
-option sets can conflict (`--use-openssl-ca` with `--use-bundled-ca`) and node then does not start. With no npm setting, your
-`NODE_OPTIONS` is kept. The setting is read as the install's own `npm ci --prefix <tree>` reads its config: run from your
-directory, so a relative `NPM_CONFIG_USERCONFIG` or `NPM_CONFIG_GLOBALCONFIG` resolves there. `--prefix` also moves npm's default
-global npmrc (`etc/npmrc` under node's install prefix) into the tree, so a `node-options` there is not seen: put it in your user
-npmrc, or point `NPM_CONFIG_GLOBALCONFIG` at that file. A global npmrc your npm package names itself (its built-in `globalconfig`)
-is still read.
-
 ## Claude Desktop: `computer claude`
 
 - `computer claude install` sets `mcpServers["desktop-commander"]` in `${XDG_CONFIG_HOME:-~/.config}/Claude/claude_desktop_config.json`

@@ -11,8 +11,8 @@ Nothing runs as root, nothing is left running (no unit, tunnel, public URL or co
 shell: uv and Node come from the pinned official tar.gz in `pins.ARCHIVE_PINS`, checked with `sha256sum -c` BEFORE they are
 unpacked, and `computer` from the git tag of the hub's own version.
 INVARIANTS: with `yes=False` nothing on the member changes. A missing prerequisite that user space cannot supply (git, curl/wget,
-a CPU without a pin) is refused before the first change. A Desktop Commander warning (the PDF browser was not downloaded) is a
-warning in the report, never a failure: shell, file and search tools work without it.
+a CPU without a pin) is refused before the first change. A warning of the member's Desktop Commander install is a
+warning in the report, never a failure.
 """
 
 from __future__ import annotations
