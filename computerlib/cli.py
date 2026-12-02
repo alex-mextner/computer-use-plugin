@@ -49,15 +49,15 @@ def build_parser() -> argparse.ArgumentParser:
             allow_abbrev=False,
         )
         target.configure(sub)
-        sub.set_defaults(_run=target.run, _parser=sub)
-    parser.set_defaults(_parser=parser)
+        sub.set_defaults(run_target=target.run)
+
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    run = getattr(args, "_run", None)
+    run = getattr(args, "run_target", None)
     if run is None:
         parser.print_help()
         return 0
