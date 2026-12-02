@@ -33,6 +33,13 @@ COMPUTER_COMMAND = re.compile(r"^[A-Za-z0-9_./+@-]{1,200}$")
 
 DEFAULT_CALL_TIMEOUT = 600.0
 DEFAULT_CONNECT_TIMEOUT = 20.0
+DEFAULT_CONNECT_RETRY_SECONDS = 60.0
+# Below this a retry never begins (session._MIN_ATTEMPT plus the first pause leave no room for one): the setting would be 0 in all
+# but name, so it is refused instead.
+MIN_CONNECT_RETRY_SECONDS = 10.0
+# The connector cuts a request at about 100 s (hub._MAX_ROUND_SECONDS keeps list_machines under it too): a call still waiting to
+# start its machine's session after that would run its command for a caller that was already told it failed.
+MAX_CONNECT_RETRY_SECONDS = 80.0
 MAX_SECONDS = 86400.0  # one day: far beyond any call, far below what `Event.wait` accepts
 DEFAULT_IDLE_SECONDS = 900
 DEFAULT_MAX_OUTPUT = 1_000_000
@@ -59,6 +66,9 @@ class FleetConfig:
     members: tuple[Member, ...] = ()
     call_timeout: float = DEFAULT_CALL_TIMEOUT
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT
+    # How long a call keeps retrying a member that is not reachable yet (a machine that is still booting, a network that is not up
+    # yet) before it reports the member down; 0 tries once.
+    connect_retry_seconds: float = DEFAULT_CONNECT_RETRY_SECONDS
     idle_seconds: int = DEFAULT_IDLE_SECONDS
     max_output: int = DEFAULT_MAX_OUTPUT
 
@@ -148,13 +158,31 @@ def _count(raw: dict[str, object], key: str, where: str) -> int | None:
     return value
 
 
-def _seconds(raw: dict[str, object], key: str, default: float, where: str) -> float:
+def _seconds(
+    raw: dict[str, object],
+    key: str,
+    default: float,
+    where: str,
+    *,
+    zero_ok: bool = False,
+    lowest: float = 0.0,
+    upper: float = MAX_SECONDS,
+) -> float:
     value = raw.get(key, default)
     # The bound keeps every value safe for `Event.wait`, which raises OverflowError past `threading.TIMEOUT_MAX` and ValueError
     # for nan; a TOML file may spell inf and nan.
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= MAX_SECONDS:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not ((zero_ok and value == 0) or (value >= lowest if lowest > 0 else value > 0))
+        or not value <= upper
+    ):
+        if lowest > 0:
+            floor = f"{'0 (off) or ' if zero_ok else ''}{lowest:g} or more"
+        else:
+            floor = "0 or more" if zero_ok else "above 0"
         raise ConfigError(
-            what=f"{where}: {key} must be a number of seconds above 0 and at most {MAX_SECONDS:g}",
+            what=f"{where}: {key} must be a number of seconds {floor} and at most {upper:g}",
             why=f"got {value!r}",
             fix=f"fix {config_path()}",
         )
@@ -162,7 +190,7 @@ def _seconds(raw: dict[str, object], key: str, default: float, where: str) -> fl
 
 
 _MEMBER_KEYS = frozenset({"ssh", "user", "enabled", "computer", "note", "idle_seconds", "max_output"})
-_SETTING_KEYS = frozenset({"call_timeout", "connect_timeout", "idle_seconds", "max_output"})
+_SETTING_KEYS = frozenset({"call_timeout", "connect_timeout", "connect_retry_seconds", "idle_seconds", "max_output"})
 
 
 def parse(text: str) -> FleetConfig:
@@ -228,6 +256,15 @@ def parse(text: str) -> FleetConfig:
         members=tuple(members),
         call_timeout=_seconds(settings, "call_timeout", DEFAULT_CALL_TIMEOUT, "[settings]"),
         connect_timeout=_seconds(settings, "connect_timeout", DEFAULT_CONNECT_TIMEOUT, "[settings]"),
+        connect_retry_seconds=_seconds(
+            settings,
+            "connect_retry_seconds",
+            DEFAULT_CONNECT_RETRY_SECONDS,
+            "[settings]",
+            zero_ok=True,
+            lowest=MIN_CONNECT_RETRY_SECONDS,
+            upper=MAX_CONNECT_RETRY_SECONDS,
+        ),
         idle_seconds=DEFAULT_IDLE_SECONDS if idle is None else idle,
         max_output=DEFAULT_MAX_OUTPUT if cap is None else cap,
     )
@@ -241,6 +278,12 @@ def render(config: FleetConfig) -> str:
         "[settings]",
         f"call_timeout = {config.call_timeout:g}",
         f"connect_timeout = {config.connect_timeout:g}",
+        # Only when set: a 0.6.1 hub that hot-reloads this file refuses a setting it does not know.
+        *(
+            [f"connect_retry_seconds = {config.connect_retry_seconds:g}"]
+            if config.connect_retry_seconds != DEFAULT_CONNECT_RETRY_SECONDS
+            else []
+        ),
         f"idle_seconds = {config.idle_seconds}",
         f"max_output = {config.max_output}",
     ]

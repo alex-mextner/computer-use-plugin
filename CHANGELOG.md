@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.6.4
+
+- A call to a fleet machine that is not reachable yet is retried instead of failing at the first refusal (#95). A machine that has
+  just rebooted (sshd up before the tailscale interface, a board still booting) refused ssh for a few seconds and `list_machines`
+  and the call said `offline`. Starting a member's session now tries again with short pauses (1, 2, 4, 8 s) when the failure is
+  one that time cures (connection refused, timed out, no route, name not resolved, connection dropped during login, or any other
+  ssh exit 255 that does not name a cause that needs you), for the new `[settings] connect_retry_seconds` (default 60, `0` turns it
+  off, otherwise 10 to 80 because the connector cuts a request at about 100 s), counted from the call's arrival. A retry begins only
+  with its pause and 6 s for the attempt still inside the budget, and every attempt gets the whole `connect_timeout` unless that
+  would run past 80 s after the call arrived. A key that is refused, a host key that changed
+  or is not pinned, a `computer` that is missing, too old or not executable, an ssh that cannot negotiate or is misconfigured, and
+  a Desktop Commander that does not answer the handshake within `connect_timeout` are not retried and fail at once as before.
+  Calls queued behind a start that failed take its failure as their answer and start nothing. The answer, when the budget is used
+  up, names the last cause and the number of attempts. Editing or disabling the machine in `fleet.toml` ends the retries before
+  the next attempt. Each retry is a `fleet: machine=<name> retry=<n> in_s=<pause> state=<state> reason="..."` line in the bridge
+  journal, followed by `retry=ok` or `retry=gave-up`. While a call retries, `list_machines` shows the machine as `starting` and its
+  reason names the last failure; probes (`list_machines` for an idle machine, `fleet status`, `fleet doctor`) are still one attempt
+  limited by `connect_timeout`. `latency_ms` is the attempt that worked. `fleet.toml` gets `connect_retry_seconds` written only when
+  it is not the default, so a 0.6.1 hub still reads a file saved by this version.
+
 ## 0.6.3
 
 - `computer mcp install` no longer downloads puppeteer's Chrome for Testing (about 150 MB) and no longer warns that "the browser for

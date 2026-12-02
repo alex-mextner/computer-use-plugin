@@ -7,6 +7,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import re
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -16,7 +17,9 @@ from typing import cast
 import pytest
 
 from computerlib import dc_relay
+from computerlib.fleet import config as fleet_config
 from computerlib.fleet import hub as hub_module
+from computerlib.fleet import session as session_module
 from computerlib.fleet import status as fleet_status
 from computerlib.fleet.config import Member
 from computerlib.fleet.hub import MAX_IN_FLIGHT, Hub
@@ -850,3 +853,121 @@ def test_an_output_cap_drops_the_text_items_after_the_cut(hub: Hub) -> None:
     assert next(item.get("text") for item in kept if item["type"] == "text") == "abcde"
     assert all(item.get("text") != "" for item in kept) and not any(item.get("text") == "later" for item in kept)
     assert any(item["type"] == "image" for item in kept)
+
+
+# ---- retrying a member that is not reachable yet (#95) ------------------------------------------------------------------------
+
+
+@pytest.fixture
+def quick_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(session_module, "RETRY_DELAYS", (0.01,))
+    monkeypatch.setattr(session_module, "_MIN_ATTEMPT", 0.05)
+    monkeypatch.setattr(fleet_config, "MIN_CONNECT_RETRY_SECONDS", 0.01)
+
+
+def _not_yet() -> MemberError:
+    return MemberError(UNREACHABLE, "alpha refuses ssh connections (Connection refused)", retryable=True)
+
+
+@pytest.mark.usefixtures("quick_retries")
+def test_a_call_waits_out_a_member_that_is_not_reachable_yet_and_logs_each_retry(
+    hub: Hub, sessions: SessionFactory, log: Log
+) -> None:
+    write_fleet({"alpha": "alpha"})
+    sessions.start_errors = [_not_yet(), _not_yet()]
+    replies = Replies()
+    _dispatch(hub, _call(1, "whoami", {"machine": "alpha"}), replies)
+    assert "done by alpha" in replies.text()
+    assert len(sessions.made) == 3, "two failed starts and the one that worked"
+    until(lambda: log.has("tool=whoami status=ok"), "the call ended")
+    assert log.has('fleet: machine=alpha retry=2 in_s=0.01 state=unreachable reason="alpha refuses ssh connections')
+    assert log.has("fleet: machine=alpha retry=3 in_s=0.01") and log.has("fleet: machine=alpha retry=ok attempts=3")
+
+
+@pytest.mark.usefixtures("quick_retries")
+def test_a_failure_that_needs_the_owner_is_not_retried(hub: Hub, sessions: SessionFactory, log: Log) -> None:
+    write_fleet({"alpha": "alpha"})
+    sessions.start_error = MemberError("pending-auth", "the hub's ssh key is not authorised on alpha")
+    replies = Replies()
+    _dispatch(hub, _call(1, "whoami", {"machine": "alpha"}), replies)
+    assert "not authorised" in replies.text() and "attempts" not in replies.text()
+    until(lambda: log.has("status=pending-auth"), "the call ended")
+    assert len(sessions.made) == 1 and not log.has("retry=")
+
+
+@pytest.mark.usefixtures("quick_retries")
+def test_calls_queued_behind_a_start_that_failed_take_its_failure_and_start_nothing(
+    hub: Hub, sessions: SessionFactory, log: Log, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A queued call starting its own attempt would begin long after it arrived (a hung member: a start per call, one after
+    # another) and could run its command for a caller the connector has given up on.
+    monkeypatch.setattr(session_module, "RETRY_DELAYS", (0.01, 0.02, 0.4))
+    write_fleet({"alpha": "alpha"}, settings="connect_retry_seconds = 1")
+    sessions.start_error = _not_yet()
+    first, second = Replies(), Replies()
+    _dispatch(hub, _call(1, "whoami", {"machine": "alpha"}), first)
+    _dispatch(hub, _call(2, "whoami", {"machine": "alpha"}), second)
+    assert first.text() == second.text()
+    told = re.search(r"still failing after (\d+) attempts", first.text())
+    assert told is not None, first.text()
+    until(lambda: log.text.count("status=unreachable") == 2, "both calls ended")
+    assert len(sessions.made) == int(told.group(1)), "the queued call started a session of its own"
+    assert log.text.count("retry=gave-up") == 1
+
+
+@pytest.mark.usefixtures("quick_retries")
+def test_a_retryable_failure_then_one_that_needs_the_owner_ends_with_the_owners_message_and_a_gave_up_line(
+    hub: Hub, sessions: SessionFactory, log: Log
+) -> None:
+    write_fleet({"alpha": "alpha"}, settings="connect_retry_seconds = 30")
+    sessions.start_errors = [_not_yet(), MemberError("pending-auth", "the hub's ssh key is not authorised on alpha")]
+    replies = Replies()
+    _dispatch(hub, _call(1, "whoami", {"machine": "alpha"}), replies)
+    assert "not authorised" in replies.text() and "still failing" not in replies.text()
+    until(lambda: log.has("retry=gave-up attempts=2 state=pending-auth"), "the journal says it gave up")
+
+
+@pytest.mark.usefixtures("quick_retries")
+def test_a_cancel_during_a_retry_pause_ends_the_call_and_leaves_nothing_behind(
+    hub: Hub, sessions: SessionFactory, log: Log, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_module, "RETRY_DELAYS", (5.0,))
+    write_fleet({"alpha": "alpha"}, settings="connect_retry_seconds = 30")
+    sessions.start_error = _not_yet()
+    replies = Replies()
+    _dispatch(hub, _call(9, "whoami", {"machine": "alpha"}), replies)
+    until(lambda: log.has("fleet: machine=alpha retry=2"), "the call began retrying")
+    assert _cancel(hub, 9) is None
+    until(lambda: log.has("tool=whoami status=cancelled"), "the cancelled call ended")
+    assert replies.lines == [] and len(sessions.made) == 1
+    assert hub._retrying == {} and hub._handshake_age("alpha") is None  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.usefixtures("quick_retries")
+def test_a_member_changed_in_fleet_toml_during_the_pauses_is_not_dialled_again(
+    hub: Hub, sessions: SessionFactory, log: Log, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_module, "RETRY_DELAYS", (0.5,))
+    write_fleet({"alpha": "alpha"}, settings="connect_retry_seconds = 30")
+    sessions.start_error = _not_yet()
+    replies = Replies()
+    _dispatch(hub, _call(1, "whoami", {"machine": "alpha"}), replies)
+    until(lambda: log.has("fleet: machine=alpha retry=2"), "the call began retrying")
+    write_fleet({"alpha": "elsewhere"}, settings="connect_retry_seconds = 30")
+    assert "removed or changed in fleet.toml" in replies.text()
+    assert len(sessions.made) == 1, "the old target was dialled again after fleet.toml replaced it"
+    assert hub._status.get("alpha") is None, "the old target's failure was filed as the new member's status"  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.usefixtures("quick_retries")
+def test_the_latency_of_a_retried_start_is_that_of_the_attempt_that_worked(
+    hub: Hub, sessions: SessionFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_module, "RETRY_DELAYS", (0.4,))
+    write_fleet({"alpha": "alpha"}, settings="connect_retry_seconds = 30")
+    sessions.start_errors = [_not_yet()]
+    replies = Replies()
+    _dispatch(hub, _call(1, "whoami", {"machine": "alpha"}), replies)
+    assert "done by alpha" in replies.text()
+    status = hub._status["alpha"]  # pyright: ignore[reportPrivateUsage]
+    assert status.latency_ms is not None and status.latency_ms < 300, status.latency_ms

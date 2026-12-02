@@ -3,7 +3,8 @@
 Layout under $FAKE_FLEET_ROOT: `members/<target>/` is one machine: `home/` (its HOME; `.ssh/authorized_keys` is read like sshd
 reads it), `bin/` (its PATH, first), `host_key` + `host_key.pub` (its host key), an optional `banner` file (text written to
 stdout before the command runs, like a noisy login shell) and an optional `mode` file: `down` (no route: connection timed out),
-`refused` (connection refused), `hang` (never answers), `denied` (every key refused), `slow:<seconds>` (logs in, then the
+`refused` (connection refused), `flaky:<n>` (refuses the first n connections, then works: a machine whose sshd is not up yet),
+`hang` (never answers), `denied` (every key refused), `slow:<seconds>` (logs in, then the
 command starts only after that long: a cold start of the member's Desktop Commander).
 A target without a directory does not resolve.
 What it emulates, because the fleet's security rests on it:
@@ -90,6 +91,12 @@ def refuse_by_mode(member: Path, target: str) -> None:
         time.sleep(60)  # a black hole: neither an answer nor a refusal
     if mode == "refused":
         fail(f"ssh: connect to host {target} port 22: Connection refused")
+    if mode.startswith("flaky:"):  # sshd that is not up yet: the first N connections are refused, the next ones work
+        counter = member / "flaky_refused"
+        refused = int(counter.read_text()) if counter.exists() else 0
+        if refused < int(mode.removeprefix("flaky:")):
+            counter.write_text(str(refused + 1))
+            fail(f"ssh: connect to host {target} port 22: Connection refused")
 
 
 def read_config(path: Path | None, target: str) -> dict[str, list[str]]:
