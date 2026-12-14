@@ -94,7 +94,7 @@ def test_every_supported_architecture_has_a_pin_for_each_binary() -> None:
 
 
 def test_arm64_pins_are_the_published_arm64_assets_and_32_bit_arm_has_none() -> None:
-    """aarch64 boards (an Odroid on a 64-bit OS) get the arm64 builds; armv7l has no mcp-auth-proxy build upstream, so no pin."""
+    """aarch64 single-board computers (64-bit OS) get the arm64 builds; armv7l has no mcp-auth-proxy build upstream, so no pin."""
     proxy, tunnel = binary_pin("mcp-auth-proxy", "aarch64"), binary_pin("cloudflared", "aarch64")
     assert proxy is not None and proxy.url.endswith("/mcp-auth-proxy-linux-arm64")
     assert tunnel is not None and tunnel.url.endswith("/cloudflared-linux-arm64")

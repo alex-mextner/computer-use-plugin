@@ -36,7 +36,7 @@ the dist is `hyper-<name>` with a different command name, like `hyper-qa` -> `qa
 - Exit codes via `agenttools_errors` (`guard`, `AgentToolError(what=, why=, fix=)`); listed in `--help`.
 - agent-tools libs are consumed as direct git URLs pinned to ONE SHA in `pyproject.toml` (no registry serves them and their own
   agent-tools deps do not resolve transitively, so every needed dist is listed). This is the first declared git dependency in the
-  ecosystem. CI runs `git ls-remote https://git.hyperide.ai/ultrabricks/agent-tools.git` to prove the host is reachable from the runner.
+  ecosystem. CI runs `git ls-remote` on that repository to prove its git host is reachable from the runner.
 - Utility code useful to other tools belongs in agent-tools/lib via its own ticket/PR (never fork a lib here). Target-specific code
   (ChatGPT dialog helper, the OAuth shim rules, the pin table) lives here.
 - Never print or log passwords, tokens, cookies or keys. The password lives in a 0600 file (keychain-cli is the preferred store).

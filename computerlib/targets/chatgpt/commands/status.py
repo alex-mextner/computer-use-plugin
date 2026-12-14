@@ -45,7 +45,11 @@ class StatusReport:
         lines = [f"mode: {self.mode}   url: {self.url}   {'healthy' if self.healthy else 'UNHEALTHY'}"]
         lines += [f"  {u.name}: {u.active}/{u.sub} restarts={u.restarts} enabled={u.enabled}" for u in self.units]
         lines.append(
-            "  local: " + ", ".join(f"{name} {'answers' if ok else 'DOES NOT ANSWER'}" for name, ok in self.local.items())
+            "  local: "
+            + ", ".join(
+                f"{name} {'answers' if ok else 'DOES NOT ANSWER'}"
+                for name, ok in self.local.items()  # topology-ok: attribute
+            )
         )
         lines.append(f"  last request: {self.last_request or 'none yet'}")
         lines.append(f"  verified ChatGPT tool calls: {self.chatgpt_tool_calls} (last: {self.last_chatgpt_tool_call or 'never'})")

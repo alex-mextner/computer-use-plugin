@@ -13,7 +13,7 @@ authors = [{ name = "Alex Mextner" }]
 # agent-tools libs are consumed as direct git URLs pinned to one SHA (no registry serves them, and their own agent-tools deps do
 # not resolve transitively, so every needed dist is listed). agenttools-log lives under lib/, the others under lib/<pkg>.
 dependencies = [
-  "agenttools-errors @ git+https://git.hyperide.ai/ultrabricks/agent-tools.git@ab527cc8b040969af8de5939b719905a0569a20c#subdirectory=lib/agenttools_errors",
+  "agenttools-errors @ git+https://git.hyperide.ai/ultrabricks/agent-tools.git@ab527cc8b040969af8de5939b719905a0569a20c#subdirectory=lib/agenttools_errors", # topology-ok: package source of the agent-tools libs
 ]
 
 [project.urls]

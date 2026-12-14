@@ -148,8 +148,8 @@ Design: `docs/superpowers/specs/2026-11-11-claude-desktop-support-design.md`.
 computer chatgpt install --domain example.com
 ```
 
-On a machine whose hostname is `ubuntu-pc` this serves ChatGPT at `https://ubuntu-pc-mcp.example.com/mcp` through a Cloudflare
-tunnel named `ubuntu-pc`. `--hostname dc.example.com` sets the full name instead (pass one of the two; it replaces a saved
+On a machine whose hostname is `my-pc` this serves ChatGPT at `https://my-pc-mcp.example.com/mcp` through a Cloudflare
+tunnel named `my-pc`. `--hostname dc.example.com` sets the full name instead (pass one of the two; it replaces a saved
 domain); both are saved, so a re-run needs no flags.
 
 `computer chatgpt install` does everything, idempotently (re-running changes only what is missing or different):
@@ -213,8 +213,8 @@ connection live and says "connected" only after a real `tools/call` from a clien
 Run the same command on every machine; each gets its own tunnel, public URL and ChatGPT connector:
 
 ```sh
-computer chatgpt install --domain example.com   # on ubuntu-pc: https://ubuntu-pc-mcp.example.com/mcp, tunnel ubuntu-pc
-computer chatgpt install --domain example.com   # on odroid:    https://odroid-mcp.example.com/mcp,    tunnel odroid
+computer chatgpt install --domain example.com   # on my-pc:  https://my-pc-mcp.example.com/mcp,  tunnel my-pc
+computer chatgpt install --domain example.com   # on my-sbc: https://my-sbc-mcp.example.com/mcp, tunnel my-sbc
 ```
 
 Then add one connector per machine in ChatGPT; `connect` and `install` suggest the machine name as the connector name, so they stay
@@ -230,7 +230,7 @@ checked 2026-11-18). So `--domain` must be the zone itself; install refuses a su
 Two machines with the same hostname would collide on the tunnel name (tunnel names are per Cloudflare account): the second one is
 refused (see step 3) and `--machine-name` gives it another name. A configuration made with `--hostname` keeps working unchanged.
 
-CPUs: x86_64 and aarch64 (`mcp-auth-proxy` publishes Linux builds for amd64 and arm64 only), so an ARM board such as an Odroid needs
+CPUs: x86_64 and aarch64 (`mcp-auth-proxy` publishes Linux builds for amd64 and arm64 only), so an ARM single-board computer needs
 a 64-bit OS; on another CPU install stops before writing anything. macOS is out of scope (the stack runs as systemd user units).
 
 ### A new machine: login or an existing certificate
@@ -243,7 +243,7 @@ Without a browser at all, reuse the certificate of a machine that is already log
 
 ```sh
 computer chatgpt install --domain example.com \
-  --cloudflare-cert <(ssh ubuntu-pc cat .config/computer/chatgpt/cloudflared/cert.pem)
+  --cloudflare-cert <(ssh my-pc cat .config/computer/chatgpt/cloudflared/cert.pem)
 ```
 
 The process substitution (bash, zsh) streams the certificate straight from the other machine: no copy is left on disk, whatever
