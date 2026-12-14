@@ -313,7 +313,7 @@ def _print(check: Check) -> None:
 
 
 def _heal(ctx: Context, args: argparse.Namespace) -> int:
-    if args.json or args.local:
+    if args.json or args.local:  # topology-ok: argparse attribute, not a host
         raise UsageError(
             what="--heal takes no --json or --local",
             why="the watchdog pass prints one line per decision and never probes the public URL",
@@ -326,7 +326,7 @@ def run(args: argparse.Namespace) -> int:
     ctx = load_context()
     if args.heal:
         return _heal(ctx, args)
-    checks = collect(ctx, args.local)
+    checks = collect(ctx, args.local)  # topology-ok: argparse attribute, not a host
     if args.json:
         print(json.dumps([asdict(c) for c in checks], indent=2))
     else:

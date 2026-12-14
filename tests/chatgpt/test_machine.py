@@ -20,8 +20,8 @@ from computerlib.targets.chatgpt.settings import Settings
 @pytest.mark.parametrize(
     ("raw", "label"),
     [
-        ("ubuntu-pc", "ubuntu-pc"),
-        ("Ubuntu_PC", "ubuntu-pc"),  # uppercase and underscores
+        ("my-pc", "my-pc"),
+        ("My_PC", "my-pc"),  # uppercase and underscores
         ("my__odd..name", "my-odd-name"),  # runs of anything else become one dash
         ("-edge-", "edge"),
         ("Ödroid N2", "droid-n2"),  # non-ASCII is not a DNS label character
@@ -39,7 +39,7 @@ def test_a_long_name_leaves_room_for_the_suffix_in_one_63_character_label() -> N
     assert first == f"{label}-mcp" and len(first) <= 63
 
 
-@pytest.mark.parametrize(("system", "name"), [("Ubuntu_PC", "ubuntu-pc"), ("odroid.lan", "odroid"), ("BOX.example.com", "box")])
+@pytest.mark.parametrize(("system", "name"), [("My_PC", "my-pc"), ("sbc.lan", "sbc"), ("BOX.example.com", "box")])
 def test_the_default_machine_name_is_the_short_system_hostname(monkeypatch: pytest.MonkeyPatch, system: str, name: str) -> None:
     monkeypatch.setattr(machine, "system_hostname", lambda: system)
     assert default_machine_name() == name
@@ -62,10 +62,10 @@ def test_the_fix_names_the_option_of_the_running_command(monkeypatch: pytest.Mon
 
 
 def test_an_explicit_machine_name_must_already_be_a_label_and_the_error_suggests_one() -> None:
-    assert require_machine_name("odroid-n2") == "odroid-n2"
+    assert require_machine_name("sbc-n2") == "sbc-n2"
     with pytest.raises(UsageError) as caught:
-        require_machine_name("Odroid N2")
-    assert "--machine-name odroid-n2" in caught.value.fix
+        require_machine_name("Sbc N2")
+    assert "--machine-name sbc-n2" in caught.value.fix
 
 
 def _identify(settings: Settings, **flags: str | None) -> Settings:
@@ -139,11 +139,11 @@ def test_an_existing_hostname_only_config_keeps_its_hostname_and_tunnel() -> Non
     assert (resolved.hostname, resolved.domain, resolved.tunnel_name) == ("dc-mcp.example.com", "", "dc-local")
 
 
-@pytest.mark.parametrize("machine_name", ["ubuntu-pc", "laptop"])
+@pytest.mark.parametrize("machine_name", ["my-pc", "laptop"])
 def test_machine_name_never_moves_the_tunnel_of_a_fixed_hostname(machine_name: str) -> None:
     """The cutover layout: `install --machine-name ... --yes` would otherwise create a new tunnel, re-point the live record of the
     hostname to it and orphan `dc-local`. The same name again, or a new one, only names the connector."""
-    cutover = Settings(hostname="dc-mcp.example.com", tunnel_name="dc-local", machine_name="ubuntu-pc")
+    cutover = Settings(hostname="dc-mcp.example.com", tunnel_name="dc-local", machine_name="my-pc")
     resolved = _identify(cutover, machine_name=machine_name)
     assert (resolved.hostname, resolved.tunnel_name, resolved.machine_name) == ("dc-mcp.example.com", "dc-local", machine_name)
 

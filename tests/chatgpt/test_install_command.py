@@ -472,7 +472,7 @@ def test_machine_name_on_a_hostname_config_never_moves_its_tunnel_or_dns(
     config_file().write_text("\n".join(line for line in text.splitlines() if not line.startswith("machine_name")) + "\n")
     assert load_settings().machine_name == ""
     cloudflared_before = len(fake_cloudflared.calls(world.account))
-    for name in ("ubuntu-pc", "ubuntu-pc", "laptop"):
+    for name in ("my-pc", "my-pc", "laptop"):
         again = run_cli(capsys, "install", "--machine-name", name, "--yes", "--timeout", "0")
         assert again.code == 0, again.err
         assert fake_cloudflared.tunnels(world.account) == ["dc-local"]

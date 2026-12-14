@@ -36,7 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/rig-venv"
-          "$RUNNER_TEMP/rig-venv/bin/pip" install --quiet "git+https://git.hyperide.ai/ultrabricks/rig-cli@a71eb0a52e206aa2ee6bf824acfb7b8285c50ac9"
+          "$RUNNER_TEMP/rig-venv/bin/pip" install --quiet "git+https://git.hyperide.ai/ultrabricks/rig-cli@a71eb0a52e206aa2ee6bf824acfb7b8285c50ac9" # topology-ok: package source of the pinned rig-cli
           echo "$RUNNER_TEMP/rig-venv/bin" >> "$GITHUB_PATH"
       - name: rig lint check
         run: rig lint check --json
